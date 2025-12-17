@@ -1,4 +1,8 @@
 # Byte-compiled / optimized / DLL files
+
+*/.next/
+
+.idea/
 __pycache__/
 *.py[codz]
 *$py.class
@@ -137,7 +141,7 @@ celerybeat.pid
 # Environments
 .env
 .envrc
-.venv
+.nonsnesne
 env/
 venv/
 ENV/

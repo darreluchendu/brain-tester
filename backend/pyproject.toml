@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "brain-tester"
+version = "0.1.0"
+description = "Brain Tester - Real-time collaborative testing platform"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    {name = "Developer"}
+]
+dependencies = [
+    "fastapi>=0.95.2",
+    "uvicorn[standard]>=0.23.1",
+    "python-socketio>=5.9.0",
+    "SQLAlchemy>=2.0.19",
+    "psycopg2-binary>=2.9.10",
+    "python-dotenv>=1.0.0",
+    "alembic>=1.11.1",
+    "aioredis>=2.0.1",
+    "netifaces2",
+    "redis"
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.21.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
