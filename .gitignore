@@ -3,6 +3,7 @@
 */.next/
 
 .idea/
+*/.pytest_cache
 __pycache__/
 *.py[codz]
 *$py.class
@@ -209,3 +210,6 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# generation-time caches (ADR-0001)
+nltk_data/

@@ -1,0 +1,31 @@
+# NOTICE — bundled lexical data attributions
+
+The validation wordlists in `data/wordlists/` bundle two third-party sources.
+Both licenses require attribution; this file satisfies it (see
+`docs/research/dictionary-validation-sources.md`, sections 1.2–1.3).
+
+## WordNet 3.0 (Princeton University) — animals.txt, objects.txt
+
+Source: https://wordnet.princeton.edu/ · Data license:
+https://wordnetcode.princeton.edu/3.0/LICENSE (OSI-approved "WordNet" license;
+commercial use explicitly permitted).
+
+© 1997, 2006 Princeton University. WordNet is provided "as is" without
+warranty of any kind, and without the support of or relationship to Princeton
+University or any other institution. The entire risk as to quality and
+performance is with the user.
+
+## GeoNames — places.txt
+
+Source: https://www.geonames.org/ · Dump: cities15000.zip
+(https://download.geonames.org/export/dump/)
+
+Data © GeoNames, licensed under the Creative Commons Attribution 4.0 License
+(https://creativecommons.org/licenses/by/4.0/), provided "as is" without
+warranty. Attribution: this NOTICE names GeoNames as the source; the ASCII
+transliterations use the dump's `asciiname` field.
+
+## Generated data
+
+Regenerate with `scripts/generate_wordlists.py` (generation-time only; the
+serving process never downloads or queries these sources at runtime).
