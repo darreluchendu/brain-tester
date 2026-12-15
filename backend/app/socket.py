@@ -1,20 +1,56 @@
 # backend/app/socket.py
-import os
-import socketio
+"""Socket.IO event handlers for the letter word game (issue #10).
+
+Client -> server events:
+    join_session   {public_id, username}
+    start_game     {countdown?}            host only; session must be waiting
+    pick_letter    {letter}                round picker only
+    submit_answer  {text}
+    dispute_answer {answer_id}             any player except the submitter, while submitting
+    set_countdown  {seconds}               host only, before the first submission
+    submit_grade   {answer_id, valid}      assigned marker only, while grading
+    end_game       {}                      host only
+    restart_session {}                     host only; resets scores/letters, keeps players
+
+Server -> client events:
+    session_state    full snapshot (state, players, totals, active round w/ live submissions)
+    player_joined    {player_id, display_name}      to room
+    host_changed     {player_id, display_name}      to room (host migration)
+    round_started    {round_id, picker_id, picker_name, countdown_seconds, letter?}
+    letter_chosen    {round_id, letter}             to room
+    countdown_started {round_id, ends_at}           to room (first submission starts it)
+    countdown_updated {countdown_seconds}           to room (host override)
+    submission       {round_id, answer_id, player_id, name, text}  to room (live feed)
+    dispute_raised   {round_id, answer_id, disputer_id, name}      to room
+    grading_started  {round_id, letter, deadline, assignments:[{answer_id, text,
+                     player_name, grader_id, grader_name, suggestion}]}  to room
+    grade_progress   {round_id, graded, total}      to room
+    round_scored     {round_id, letter, results:[{player_id, name, text, valid, points}],
+                     transfers:[{answer_id, upheld, winner_id, loser_id, points}], totals}
+    game_ended       {winner_id, winner_name, totals}
+    waiting_for_players {}                         no connected player can act
+    error            {msg}                         to the offending sid
+
+All game state lives in Postgres (issues #4/#5): on (re)join the client gets a
+full session_state snapshot and any missed transitions (backend restart,
+expired timers) are applied lazily before the snapshot is emitted. Display
+names are cosmetic; identity is the Player row, reused on rejoin-by-name.
+"""
+import asyncio
 import logging
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import socketio
+from socketio import AsyncRedisManager
+
 from .db import SessionLocal
-from sqlalchemy.orm import Session
-from . import models
-import random
-import string
-from fastapi import Depends
+from . import game, models
 
 logger = logging.getLogger("uvicorn.error")
 
 # Enable Redis Manager for multi-instance deployments
-from socketio import AsyncRedisManager
-
-# Connect to Redis
 redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
 mgr = AsyncRedisManager(redis_url)
 
@@ -25,33 +61,495 @@ sio = socketio.AsyncServer(
     cors_allowed_origins="*"
 )
 
-def random_token(n=6):
-    return "".join(random.choices(string.ascii_letters + string.digits, k=n))
+# sid -> player id (str); player id (str) -> live sids. Drives picker rotation,
+# host migration and connection status in snapshots.
+_sid_player: dict[str, str] = {}
+_player_sids: dict[str, set[str]] = {}
 
-async def _validate_session(public_id: str):
+# Background timers (countdown / grading deadline), keyed by round id. Each
+# re-checks DB status before acting, so a stale task after a restart or game
+# end is a harmless no-op.
+_timers: dict[str, asyncio.Task] = {}
+
+
+def _room(session) -> str:
+    return f"session:{session.public_id}"
+
+
+def _connected(player_id) -> bool:
+    return bool(_player_sids.get(str(player_id)))
+
+
+def _connected_ids(db, session) -> set[str]:
+    """Player ids (str) with at least one live socket."""
+    return {str(p.id) for p in db.query(models.Player).filter(models.Player.session_id == session.id).all() if _connected(p.id)}
+
+
+def _active_round(db, session):
+    """Latest round that is not scored or ended."""
+    return (
+        db.query(models.Round)
+        .filter(models.Round.session_id == session.id, models.Round.status.in_(("picking", "submitting", "grading")))
+        .order_by(models.Round.created_at.desc())
+        .first()
+    )
+
+
+async def _sender_player(sid, db):
+    """Resolve the Player row behind a sid (None if not joined / stale)."""
+    data = await sio.get_session(sid) or {}
+    player_id = data.get("player_id")
+    if not player_id:
+        return None
+    try:
+        return db.query(models.Player).filter(models.Player.id == uuid.UUID(player_id)).first()
+    except ValueError:
+        return None
+
+
+async def _session_state(db, session, to):
+    """Full snapshot for resume: players, totals, active round incl. live
+    submissions and disputes."""
+    players = db.query(models.Player).filter(models.Player.session_id == session.id).order_by(models.Player.joined_at.asc()).all()
+    players_by_id = {str(p.id): p for p in players}
+    rnd = _active_round(db, session)
+    payload = {
+        "state": session.state,
+        "players": [{"id": str(p.id), "name": p.display_name, "is_host": p.is_host, "connected": _connected(p.id)} for p in players],
+        "totals": game.compute_totals_for_session(db, session.id),
+        "round": None,
+    }
+    if rnd:
+        answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).order_by(models.Answer.submitted_at.asc()).all()
+        payload["round"] = {
+            "id": str(rnd.id),
+            "letter": rnd.letter,
+            "status": rnd.status,
+            "picker_id": str(rnd.picker_player_id) if rnd.picker_player_id else None,
+            "picker_name": players_by_id[str(rnd.picker_player_id)].display_name if rnd.picker_player_id else None,
+            "countdown_seconds": rnd.countdown_seconds,
+            "countdown_end_at": rnd.countdown_end_at.isoformat() if rnd.countdown_end_at else None,
+            "grading_deadline": rnd.grading_deadline.isoformat() if rnd.grading_deadline else None,
+            "submissions": [{"answer_id": str(a.id), "player_id": str(a.player_id), "name": players_by_id.get(str(a.player_id)).display_name if str(a.player_id) in players_by_id else "?", "text": a.text} for a in answers],
+            "disputes": [{"answer_id": str(d.answer_id), "disputer_id": str(d.disputer_player_id)}
+                         for d in db.query(models.Dispute).join(models.Answer, models.Dispute.answer_id == models.Answer.id).filter(models.Answer.round_id == rnd.id).all()],
+        }
+    await sio.emit("session_state", payload, to=to)
+
+
+async def _emit_room_event(db, session, event, payload):
+    await sio.emit(event, payload, room=_room(session))
+
+
+async def _schedule_grading_deadline(rnd):
+    """Timer that scores the round when the grading window expires; answers
+    still ungraded fall back to the validator recommendation."""
+    if rnd.grading_deadline is None:
+        return
+    _timers[str(rnd.id)] = asyncio.create_task(_grading_timeout_task(str(rnd.id), rnd.grading_deadline))
+
+
+async def _grading_timeout_task(round_id_str: str, deadline: datetime):
+    await asyncio.sleep(max(0.0, (deadline - datetime.now(timezone.utc)).total_seconds()))
     db = SessionLocal()
     try:
-        return db.query(models.Session).filter(models.Session.public_id == public_id).first()
+        rnd = db.get(models.Round, uuid.UUID(round_id_str))
+        if rnd is None or rnd.status != "grading":
+            return
+        session = db.get(models.Session, rnd.session_id)
+        await _score_and_continue(db, session, rnd)
     finally:
         db.close()
+
+
+async def _broadcast_grading(db, session, payload):
+    """Public grading info (NO validator suggestions — submissions are already
+    public, but suggestions are the markers' private aid) plus a private
+    grading_task per connected marker with their assignments + suggestions."""
+    public = {**payload, "assignments": [{k: v for k, v in a.items() if k != "suggestion"} for a in payload["assignments"]]}
+    await _emit_room_event(db, session, "grading_started", public)
+    by_grader: dict[str, list] = {}
+    for a in payload["assignments"]:
+        if a["grader_id"]:
+            by_grader.setdefault(a["grader_id"], []).append(a)
+    for grader_id, items in by_grader.items():
+        for sid in _player_sids.get(grader_id, set()):
+            await sio.emit("grading_task", {"round_id": payload["round_id"], "assignments": items}, to=sid)
+
+
+async def _score_and_continue(db, session, rnd):
+    """Score the round, broadcast results, then either end the game (all 26
+    letters used) or start the next round with the rotated picker."""
+    payload = game.score_round(db, rnd)
+    db.commit()
+    await _emit_room_event(db, session, "round_scored", {**payload, "letter": rnd.letter})
+    if not game.unused_letters(db, session):
+        session.state = "ended"
+        db.commit()
+        win = game.winner(db, session)
+        await _emit_room_event(db, session, "game_ended", {
+            "winner_id": str(win.id) if win else None,
+            "winner_name": win.display_name if win else None,
+            "totals": payload["totals"],
+        })
+        return
+    picker = game.next_picker(db, session, _connected_ids(db, session))
+    if picker is None:
+        await _emit_room_event(db, session, "waiting_for_players", {})
+        return
+    rnd = game.create_round(db, session, picker, rnd.countdown_seconds)
+    db.commit()
+    await _emit_room_event(db, session, "round_started", {
+        "round_id": str(rnd.id),
+        "picker_id": str(picker.id),
+        "picker_name": picker.display_name,
+        "countdown_seconds": rnd.countdown_seconds,
+    })
+    # Full snapshot so clients drop the scored-round screen cleanly.
+    await _session_state(db, session, _room(session))
+
+
+async def _lazy_advance(db, session):
+    """Apply missed transitions before a snapshot (backend restart, expired
+    timers). Mirrors the task-driven path so state never goes stale."""
+    rnd = _active_round(db, session)
+    if rnd is None:
+        return
+    now = datetime.now(timezone.utc)
+    all_player_ids = [str(p.id) for p in db.query(models.Player).filter(models.Player.session_id == session.id).all()]
+    if rnd.status == "submitting" and rnd.countdown_end_at and rnd.countdown_end_at <= now:
+        payload = game.begin_grading(db, rnd, all_player_ids)
+        db.commit()
+        await _broadcast_grading(db, session, payload)
+        await _schedule_grading_deadline(rnd)
+        return
+    if rnd.status == "grading":
+        answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).count()
+        graded = db.query(models.Grade).join(models.Answer, models.Grade.answer_id == models.Answer.id).filter(models.Answer.round_id == rnd.id).count()
+        if graded >= answers or (rnd.grading_deadline and rnd.grading_deadline <= now):
+            await _score_and_continue(db, session, rnd)
+            return
+        # Grading still open: re-broadcast tasks so resumed markers see them.
+        await _broadcast_grading(db, session, game.grading_payload(db, rnd))
+
+
+async def _start_round(db, session, countdown: int):
+    """Create the next round for a connected picker (used by start/restart)."""
+    picker = game.next_picker(db, session, _connected_ids(db, session))
+    if picker is None:
+        return None
+    rnd = game.create_round(db, session, picker, countdown)
+    db.commit()
+    await _emit_room_event(db, session, "round_started", {
+        "round_id": str(rnd.id),
+        "picker_id": str(picker.id),
+        "picker_name": picker.display_name,
+        "countdown_seconds": rnd.countdown_seconds,
+    })
+    return rnd
+
 
 @sio.event
 async def connect(sid, environ):
     logger.info("Client connected: %s", sid)
 
+
 @sio.event
 async def disconnect(sid):
     logger.info("Client disconnected: %s", sid)
+    player_id = _sid_player.pop(sid, None)
+    if not player_id:
+        return
+    sids = _player_sids.get(player_id, set())
+    sids.discard(sid)
+    if not sids:
+        _player_sids.pop(player_id, None)
+        db = SessionLocal()
+        try:
+            player = db.get(models.Player, uuid.UUID(player_id))
+            if player is None:
+                return
+            session = db.get(models.Session, player.session_id)
+            # Host migration: longest-connected player takes over.
+            if player.is_host:
+                candidates = db.query(models.Player).filter(models.Player.session_id == session.id, models.Player.id != player.id).order_by(models.Player.joined_at.asc()).all()
+                for candidate in candidates:
+                    if _connected(candidate.id):
+                        player.is_host = False
+                        candidate.is_host = True
+                        db.commit()
+                        await _emit_room_event(db, session, "host_changed", {"player_id": str(candidate.id), "display_name": candidate.display_name})
+                        await _session_state(db, session, _room(session))
+                        break
+        finally:
+            db.close()
+
 
 @sio.event
 async def join_session(sid, data):
-    public_id = data.get("public_id")
-    username = data.get("username", "anon")
-    session = await _validate_session(public_id)
-    if not session:
-        await sio.emit("error", {"msg": "Invalid session"}, to=sid)
-        return
-    room = f"session:{public_id}"
-    await sio.save_session(sid, {"public_id": public_id, "username": username})
-    await sio.enter_room(sid, room)
-    await sio.emit("player_joined", {"username": username}, room=room)
+    public_id = (data or {}).get("public_id")
+    username = ((data or {}).get("username") or "anon").strip()[:40] or "anon"
+    db = SessionLocal()
+    try:
+        session = db.query(models.Session).filter(models.Session.public_id == public_id).first()
+        if not session:
+            await sio.emit("error", {"msg": "Invalid session"}, to=sid)
+            return
+        await _lazy_advance(db, session)
+        player = game.get_or_create_player(db, session, username)
+        if session.state == "waiting" and not any(p.is_host for p in db.query(models.Player).filter(models.Player.session_id == session.id).all()):
+            player.is_host = True
+        db.commit()
+        _sid_player[sid] = str(player.id)
+        _player_sids.setdefault(str(player.id), set()).add(sid)
+        await sio.save_session(sid, {"public_id": public_id, "username": username, "player_id": str(player.id)})
+        await sio.enter_room(sid, _room(session))
+        # tell THIS client who it is (the room event is for everyone else)
+        await sio.emit("join_ok", {"player_id": str(player.id), "display_name": username}, to=sid)
+        await _emit_room_event(db, session, "player_joined", {"player_id": str(player.id), "display_name": username})
+        await _session_state(db, session, sid)
+    finally:
+        db.close()
+
+
+@sio.event
+async def start_game(sid, data):
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None or not player.is_host:
+            await sio.emit("error", {"msg": "Only the host can start the game"}, to=sid)
+            return
+        session = db.get(models.Session, player.session_id)
+        if session.state != "waiting":
+            await sio.emit("error", {"msg": "Game already started"}, to=sid)
+            return
+        player_count = db.query(models.Player).filter(models.Player.session_id == session.id).count()
+        if player_count < game.MIN_PLAYERS_TO_START:
+            await sio.emit("error", {"msg": f"Need at least {game.MIN_PLAYERS_TO_START} players"}, to=sid)
+            return
+        countdown = int((data or {}).get("countdown") or game.DEFAULT_COUNTDOWN_SECONDS)
+        countdown = max(5, min(300, countdown))
+        session.state = "playing"
+        db.commit()
+        await _start_round(db, session, countdown)
+        await _session_state(db, session, _room(session))
+    finally:
+        db.close()
+
+
+@sio.event
+async def pick_letter(sid, data):
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None:
+            return
+        session = db.get(models.Session, player.session_id)
+        rnd = _active_round(db, session)
+        if rnd is None or rnd.status != "picking":
+            await sio.emit("error", {"msg": "No round is picking right now"}, to=sid)
+            return
+        if str(rnd.picker_player_id) != str(player.id):
+            await sio.emit("error", {"msg": "Only the round picker can choose the letter"}, to=sid)
+            return
+        letter = ((data or {}).get("letter") or "").strip()
+        if len(letter) != 1 or letter.lower() not in game.unused_letters(db, session):
+            await sio.emit("error", {"msg": "Letter must be a single unused A-Z character"}, to=sid)
+            return
+        game.begin_submission(db, rnd, letter)
+        db.commit()
+        await _emit_room_event(db, session, "letter_chosen", {"round_id": str(rnd.id), "letter": letter.lower()})
+    finally:
+        db.close()
+
+
+@sio.event
+async def submit_answer(sid, data):
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None:
+            return
+        session = db.get(models.Session, player.session_id)
+        rnd = _active_round(db, session)
+        if rnd is None or rnd.status != "submitting":
+            await sio.emit("error", {"msg": "No round is open for submissions"}, to=sid)
+            return
+        text = (data or {}).get("text") or ""
+        answer = game.record_submission(db, rnd, player, text)
+        if answer is None:
+            await sio.emit("error", {"msg": "Rejected: wrong letter, empty, or already submitted"}, to=sid)
+            return
+        db.commit()
+        await _emit_room_event(db, session, "submission", {
+            "round_id": str(rnd.id),
+            "answer_id": str(answer.id),
+            "player_id": str(player.id),
+            "name": player.display_name,
+            "text": answer.text,
+        })
+        # Countdown starts with the FIRST submission (issue #4).
+        if rnd.countdown_end_at is None:
+            rnd.countdown_end_at = datetime.now(timezone.utc) + timedelta(seconds=rnd.countdown_seconds)
+            db.commit()
+            await _emit_room_event(db, session, "countdown_started", {"round_id": str(rnd.id), "ends_at": rnd.countdown_end_at.isoformat()})
+            _timers[str(rnd.id)] = asyncio.create_task(_countdown_task(str(rnd.id)))
+    finally:
+        db.close()
+
+
+async def _countdown_task(round_id_str: str):
+    db = SessionLocal()
+    try:
+        rnd = db.get(models.Round, uuid.UUID(round_id_str))
+        if rnd is None or rnd.countdown_end_at is None:
+            return
+        delay = max(0.0, (rnd.countdown_end_at - datetime.now(timezone.utc)).total_seconds())
+        await asyncio.sleep(delay)
+        rnd = db.get(models.Round, uuid.UUID(round_id_str))
+        if rnd is None or rnd.status != "submitting":
+            return
+        session = db.get(models.Session, rnd.session_id)
+        all_player_ids = [str(p.id) for p in db.query(models.Player).filter(models.Player.session_id == session.id).all()]
+        payload = game.begin_grading(db, rnd, all_player_ids)
+        db.commit()
+        await _broadcast_grading(db, session, payload)
+        await _schedule_grading_deadline(rnd)
+    finally:
+        db.close()
+
+
+@sio.event
+async def set_countdown(sid, data):
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None or not player.is_host:
+            await sio.emit("error", {"msg": "Only the host can set the countdown"}, to=sid)
+            return
+        session = db.get(models.Session, player.session_id)
+        rnd = _active_round(db, session)
+        if rnd is None or rnd.status != "submitting" or rnd.countdown_end_at is not None:
+            await sio.emit("error", {"msg": "Countdown can only be set before the first submission"}, to=sid)
+            return
+        seconds = max(5, min(300, int((data or {}).get("seconds") or 30)))
+        rnd.countdown_seconds = seconds
+        db.commit()
+        await _emit_room_event(db, session, "countdown_updated", {"round_id": str(rnd.id), "countdown_seconds": seconds})
+    finally:
+        db.close()
+
+
+@sio.event
+async def dispute_answer(sid, data):
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None:
+            return
+        session = db.get(models.Session, player.session_id)
+        rnd = _active_round(db, session)
+        if rnd is None or rnd.status != "submitting":
+            await sio.emit("error", {"msg": "Disputes are open only while a round is submitting"}, to=sid)
+            return
+        try:
+            answer_id = uuid.UUID((data or {}).get("answer_id") or "")
+        except ValueError:
+            await sio.emit("error", {"msg": "Invalid answer id"}, to=sid)
+            return
+        answer = db.get(models.Answer, answer_id)
+        if answer is None or str(answer.round_id) != str(rnd.id):
+            await sio.emit("error", {"msg": "Answer not found in this round"}, to=sid)
+            return
+        dispute = game.record_dispute(db, rnd, player, answer)
+        if dispute is None:
+            await sio.emit("error", {"msg": "Cannot dispute your own answer or already disputed"}, to=sid)
+            return
+        db.commit()
+        await _emit_room_event(db, session, "dispute_raised", {
+            "round_id": str(rnd.id),
+            "answer_id": str(answer.id),
+            "disputer_id": str(player.id),
+            "name": player.display_name,
+        })
+    finally:
+        db.close()
+
+
+@sio.event
+async def submit_grade(sid, data):
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None:
+            return
+        session = db.get(models.Session, player.session_id)
+        rnd = _active_round(db, session)
+        if rnd is None or rnd.status != "grading":
+            await sio.emit("error", {"msg": "No round is open for grading"}, to=sid)
+            return
+        try:
+            answer_id = uuid.UUID((data or {}).get("answer_id") or "")
+        except ValueError:
+            await sio.emit("error", {"msg": "Invalid answer id"}, to=sid)
+            return
+        valid = bool((data or {}).get("valid"))
+        grade = game.record_grade(db, rnd, player, answer_id, valid)
+        if grade is None:
+            await sio.emit("error", {"msg": "Not your assignment or already graded"}, to=sid)
+            return
+        db.commit()
+        total = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).count()
+        graded = db.query(models.Grade).join(models.Answer, models.Grade.answer_id == models.Answer.id).filter(models.Answer.round_id == rnd.id).count()
+        await _emit_room_event(db, session, "grade_progress", {"round_id": str(rnd.id), "graded": graded, "total": total})
+        if graded >= total:
+            await _score_and_continue(db, session, rnd)
+    finally:
+        db.close()
+
+
+@sio.event
+async def end_game(sid, data=None):
+    """data=None: python-socketio omits the payload arg when the client emits
+    with no data — the default keeps both call shapes working."""
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None or not player.is_host:
+            await sio.emit("error", {"msg": "Only the host can end the game"}, to=sid)
+            return
+        session = db.get(models.Session, player.session_id)
+        if session.state == "ended":
+            await sio.emit("error", {"msg": "Game already ended"}, to=sid)
+            return
+        session.state = "ended"
+        db.commit()
+        win = game.winner(db, session)
+        await _emit_room_event(db, session, "game_ended", {
+            "winner_id": str(win.id) if win else None,
+            "winner_name": win.display_name if win else None,
+            "totals": game.compute_totals_for_session(db, session.id),
+        })
+    finally:
+        db.close()
+
+
+@sio.event
+async def restart_session(sid, data=None):
+    """Host-only rematch: reset scores and letter rotation, keep players."""
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None or not player.is_host:
+            await sio.emit("error", {"msg": "Only the host can restart"}, to=sid)
+            return
+        session = db.get(models.Session, player.session_id)
+        # Deleting rounds cascades answers/grades/disputes (FK CASCADE).
+        db.query(models.Round).filter(models.Round.session_id == session.id).delete()
+        session.state = "playing"
+        db.commit()
+        await _start_round(db, session, game.DEFAULT_COUNTDOWN_SECONDS)
+        await _session_state(db, session, _room(session))
+    finally:
+        db.close()

@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, Integer, JSON, DateTime, Boolean, ForeignKey, func
+from sqlalchemy import Column, String, Integer, JSON, DateTime, Boolean, ForeignKey, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from .db import Base
 
@@ -28,3 +28,68 @@ class Player(Base):
     is_host = Column(Boolean, default=False)
     joined_at = Column(DateTime(timezone=True), server_default=func.now())
     last_seen = Column(DateTime(timezone=True))
+
+class Round(Base):
+    """One turn of the game: letter pick, submissions, peer grading, scoring.
+
+    status: picking -> submitting -> grading -> scored (or ended if the Host
+    stops the game mid-round). grader_map holds the per-round random
+    derangement (submitter player id -> marker player id, as strings) so a
+    backend restart can resume grading.
+    """
+    __tablename__ = "rounds"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_id = Column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False)
+    picker_player_id = Column(UUID(as_uuid=True), ForeignKey("players.id"), nullable=True)
+    letter = Column(String(1))  # NULL until the Picker chooses
+    countdown_seconds = Column(Integer, default=30, nullable=False)
+    status = Column(String, default="picking", nullable=False)
+    grader_map = Column(JSON)  # submitter player id (str) -> marker player id (str)
+    countdown_end_at = Column(DateTime(timezone=True))  # set when the first Answer arrives
+    grading_deadline = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    scored_at = Column(DateTime(timezone=True))
+
+class Answer(Base):
+    """A Player's submission in a Round — one per player per round.
+
+    text is uncapped (issue #5: no max-length rule); it is NOT corpus-checked
+    on submission — validity comes from the peer Marker, and the validator
+    only arbitrates Disputes at scoring time.
+    """
+    __tablename__ = "answers"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    round_id = Column(UUID(as_uuid=True), ForeignKey("rounds.id", ondelete="CASCADE"), nullable=False)
+    player_id = Column(UUID(as_uuid=True), ForeignKey("players.id"), nullable=False)
+    text = Column(String, nullable=False)
+    submitted_at = Column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (UniqueConstraint("round_id", "player_id", name="uq_answer_round_player"),)
+
+class Grade(Base):
+    """A Marker's verdict on one Answer.
+
+    An absent row means ungraded: the Marker's own answer (derangement
+    excludes self-grading; defaults valid unless disputed) or a missed
+    grading deadline (validator suggestion decides).
+    """
+    __tablename__ = "grades"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    answer_id = Column(UUID(as_uuid=True), ForeignKey("answers.id", ondelete="CASCADE"), nullable=False, unique=True)
+    grader_player_id = Column(UUID(as_uuid=True), ForeignKey("players.id"), nullable=False)
+    valid = Column(Boolean, nullable=False)
+    graded_at = Column(DateTime(timezone=True), server_default=func.now())
+
+class Dispute(Base):
+    """A flag that an Answer fails Validation.
+
+    Open only while the Round is active; arbitrated by the validator at
+    scoring (final authority, overriding the Marker). Every resolved dispute
+    transfers 3 points from the losing side to the winning side — outcome is
+    derived at scoring, not stored here.
+    """
+    __tablename__ = "disputes"
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    answer_id = Column(UUID(as_uuid=True), ForeignKey("answers.id", ondelete="CASCADE"), nullable=False)
+    disputer_player_id = Column(UUID(as_uuid=True), ForeignKey("players.id"), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (UniqueConstraint("answer_id", "disputer_player_id", name="uq_dispute_answer_disputer"),)

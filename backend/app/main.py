@@ -1,4 +1,5 @@
 import os
+import socketio
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from .db import engine, Base, SessionLocal
@@ -19,8 +20,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# mount Socket.IO ASGI app
-app.mount("/", socket.sio.ASGIApp(socket.sio, other_asgi_app=app))
+# Mount Socket.IO at its own path. (The scaffold mounted a wrapper whose
+# fallback was `app` itself at "/" — every plain HTTP request recursed
+# app -> ASGIApp -> app until RecursionError.)
+app.mount("/socket.io", socketio.ASGIApp(socket.sio))
 
 def random_token(n=6):
     return "".join(random.choices(string.ascii_letters + string.digits, k=n))
