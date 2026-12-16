@@ -183,7 +183,14 @@ async function main() {
       c.emit('grade_row', { grades });
     }
     const scored2 = await alice.waitFor('round_scored', 2);
-    const qqq = scored2.results.find((r) => r.text === 'qqqqq');
+    // Privacy (#17): a client's copy keeps its OWN words only; others' text is null.
+    check(scored2.results.filter((r) => r.player_id === aliceId).every((r) => typeof r.text === 'string'),
+      'round 2: Alice keeps her own words');
+    check(scored2.results.filter((r) => r.player_id !== aliceId).every((r) => r.text === null),
+      "round 2: other players' words are null in others' payloads");
+    // The overridden non-word qqqqq is Carol's own answer — check from Carol's copy.
+    const carolScored2 = await carol.waitFor('round_scored', 2);
+    const qqq = carolScored2.results.find((r) => r.player_id === carolId && r.text === 'qqqqq');
     check(!!qqq && qqq.valid === false && qqq.points === 0, 'qqqqq overridden to invalid by validator');
     check(scored2.transfers.length === 1 && scored2.transfers[0].upheld === true
       && scored2.transfers[0].winner_id === bobId && scored2.transfers[0].loser_id === carolId

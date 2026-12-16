@@ -73,6 +73,7 @@ sio = socketio.AsyncServer(
 # host migration and connection status in snapshots.
 _sid_player: dict[str, str] = {}
 _player_sids: dict[str, set[str]] = {}
+_details_sids: dict[str, set[str]] = {}
 
 # Background timers (countdown), keyed by round id. Each re-checks DB status
 # before acting, so a stale task after a restart or game end is a harmless
@@ -195,11 +196,104 @@ async def _session_state(db, session, to, for_player_id=None):
                 {"answer_id": str(a.id), "category": a.category, "text": a.text}
                 for a in answers if str(a.player_id) == str(for_player_id)
             ]
+    scored = (
+        db.query(models.Round)
+        .filter(models.Round.session_id == session.id, models.Round.status == "scored")
+        .order_by(models.Round.created_at.asc())
+        .all()
+    )
+    payload["settled"] = {"rounds": len(scored), "letter": scored[-1].letter if scored else None}
+    if for_player_id:
+        # Own-only resume history: past letters with MY words; everyone else's
+        # words live behind the Scoreboard > Details button (issue #17).
+        hist = []
+        for r in scored:
+            results, transfers = game.round_results(db, r)
+            hist.append({
+                "letter": r.letter,
+                "results": [
+                    {**res, "text": res["text"] if str(res["player_id"]) == str(for_player_id) else None}
+                    for res in results
+                ],
+                "transfers": transfers,
+            })
+        payload["history"] = hist
     await sio.emit("session_state", payload, to=to)
 
 
 async def _emit_room_event(db, session, event, payload):
     await sio.emit(event, payload, room=_room(session))
+
+
+def _details_payload(db, session) -> dict:
+    """Full-transparency feed for Scoreboard > Details: every player's every
+    submission for every FINISHED round (the live round is excluded until it
+    settles). Only ever pushed to sids with the Details tab open."""
+    players_by_id = {
+        str(p.id): p
+        for p in db.query(models.Player).filter(models.Player.session_id == session.id).all()
+    }
+    rounds = (
+        db.query(models.Round)
+        .filter(models.Round.session_id == session.id, models.Round.status == "scored")
+        .order_by(models.Round.created_at.asc())
+        .all()
+    )
+    out = []
+    for rnd in rounds:
+        results, transfers = game.round_results(db, rnd)
+        disputes = [
+            {"answer_id": str(d.answer_id), "disputer_name": players_by_id[str(d.disputer_player_id)].display_name}
+            for d in db.query(models.Dispute)
+            .join(models.Answer, models.Dispute.answer_id == models.Answer.id)
+            .filter(models.Answer.round_id == rnd.id)
+            .all()
+        ]
+        out.append({"letter": rnd.letter, "results": results, "transfers": transfers, "disputes": disputes})
+    return {"rounds": out}
+
+
+async def _push_details(db, session) -> None:
+    sids = _details_sids.get(str(session.id))
+    if not sids:
+        return
+    feed = _details_payload(db, session)
+    for sid in list(sids):
+        await sio.emit("scoreboard_details", feed, to=sid)
+
+
+async def _session_for_sid(sid, db):
+    player_id = _sid_player.get(sid)
+    if not player_id:
+        return None
+    player = db.get(models.Player, uuid.UUID(player_id))
+    return db.get(models.Session, player.session_id) if player else None
+
+
+@sio.event
+async def open_scoreboard_details(sid, data=None):
+    db = SessionLocal()
+    try:
+        session = await _session_for_sid(sid, db)
+        if session is None:
+            await sio.emit("error", {"msg": "Join a session first"}, to=sid)
+            return
+        _details_sids.setdefault(str(session.id), set()).add(sid)
+        await sio.emit("scoreboard_details", _details_payload(db, session), to=sid)
+    finally:
+        db.close()
+
+
+@sio.event
+async def close_scoreboard_details(sid, data=None):
+    db = SessionLocal()
+    try:
+        session = await _session_for_sid(sid, db)
+        if session is None:
+            return
+        _details_sids.get(str(session.id), set()).discard(sid)
+    finally:
+        db.close()
 
 
 async def _broadcast_grading(db, session, payload):
@@ -222,7 +316,20 @@ async def _score_and_continue(db, session, rnd):
     letters used) or start the next round with the rotated picker."""
     payload = game.score_round(db, rnd)
     db.commit()
-    await _emit_room_event(db, session, "round_scored", {**payload, "letter": rnd.letter})
+    # Per-client: a player's own words stay visible; everyone else's results
+    # ride with text stripped (issue #17 — full reveal lives behind Details).
+    base = {**payload, "letter": rnd.letter}
+    for player_id, sids in list(_player_sids.items()):
+        stripped = {
+            **base,
+            "results": [
+                {**res, "text": res["text"] if str(res["player_id"]) == str(player_id) else None}
+                for res in payload["results"]
+            ],
+        }
+        for sid in sids:
+            await sio.emit("round_scored", stripped, to=sid)
+    await _push_details(db, session)
     if not game.unused_letters(db, session):
         session.state = "ended"
         db.commit()
@@ -296,6 +403,8 @@ async def connect(sid, environ):
 @sio.event
 async def disconnect(sid):
     logger.info("Client disconnected: %s", sid)
+    for sids in _details_sids.values():
+        sids.discard(sid)
     player_id = _sid_player.pop(sid, None)
     if not player_id:
         return

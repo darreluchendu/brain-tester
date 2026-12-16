@@ -365,16 +365,23 @@ def _disputes_for_round(db: DBSession, round_id) -> list[dict]:
             for d in db.query(models.Dispute).join(models.Answer, models.Dispute.answer_id == models.Answer.id).filter(models.Answer.round_id == round_id).all()]
 
 
+def round_results(db: DBSession, rnd: models.Round) -> tuple[list[dict], list[dict]]:
+    """Read-only (answer_id, player_id, category, text, valid, points) results
+    and transfers for one already-scored round. No mutation — safe for
+    resume snapshots and the scoreboard details feed."""
+    answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).all()
+    grades = {str(g.answer_id): g.valid for g in _grades_for_round(db, rnd.id)}
+    disputes = _disputes_for_round(db, rnd.id)
+    answer_dicts = [{"answer_id": str(a.id), "player_id": str(a.player_id), "category": a.category, "text": a.text} for a in answers]
+    return compute_round_scores(rnd.letter or "", answer_dicts, grades, disputes)
+
+
 def compute_totals_for_session(db: DBSession, session_id) -> dict[str, int]:
     """Recompute running totals for the session from all scored rounds."""
     rounds = db.query(models.Round).filter(models.Round.session_id == session_id, models.Round.status == "scored").order_by(models.Round.created_at.asc()).all()
     all_results, all_transfers = [], []
     for rnd in rounds:
-        answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).all()
-        grades = {str(g.answer_id): g.valid for g in _grades_for_round(db, rnd.id)}
-        disputes = _disputes_for_round(db, rnd.id)
-        answer_dicts = [{"answer_id": str(a.id), "player_id": str(a.player_id), "category": a.category, "text": a.text} for a in answers]
-        results, transfers = compute_round_scores(rnd.letter or "", answer_dicts, grades, disputes)
+        results, transfers = round_results(db, rnd)
         all_results.append(results)
         all_transfers.append(transfers)
     return compute_totals(all_results, all_transfers)

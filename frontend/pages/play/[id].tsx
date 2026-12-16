@@ -12,7 +12,7 @@ import Head from 'next/head';
 import { useRouter } from 'next/router';
 import { io, type Socket } from 'socket.io-client';
 import {
-  Badge, Button, Callout, Card, Container, Flex, Grid, Heading, Kbd, Text, TextField, Table,
+  Badge, Button, Callout, Card, Container, Dialog, Flex, Grid, Heading, Kbd, Tabs, Text, TextField, Table,
 } from '@radix-ui/themes';
 import { CheckIcon, CopyIcon, PersonIcon, StarFilledIcon } from '@radix-ui/react-icons';
 
@@ -48,11 +48,15 @@ type Snapshot = {
   players: PlayerInfo[];
   totals: Record<string, number>;
   round: RoundInfo | null;
+  settled: { rounds: number; letter: string | null };
+  history?: { letter: string; results: RoundResult[]; transfers: Transfer[] }[];
 };
+type DetailsRound = { letter: string | null; results: RoundResult[]; transfers: Transfer[]; disputes: { answer_id: string; disputer_name: string }[] };
+type DetailsFeed = { rounds: DetailsRound[] };
 type GraderAnswer = { answer_id: string; category: Category; text: string; suggestion: boolean };
 type GraderRow = { player_id: string; player_name: string; grader_id: string | null; grader_name: string | null; answers: GraderAnswer[] };
 type CalloutAssignment = { target_player_id: string; target_name: string; grader_id: string | null; grader_name: string | null };
-type RoundResult = { answer_id: string; player_id: string; category: Category | null; text: string; valid: boolean; points: number };
+type RoundResult = { answer_id: string; player_id: string; category: Category | null; text: string | null; valid: boolean; points: number };
 type Transfer = { upheld: boolean; winner_id: string; loser_id: string; points: number };
 type Reveal = { category: Category; text: string; player_name: string; disputer_name: string };
 // Client-side ledger history: round_scored events are folded into this map so
@@ -94,9 +98,12 @@ export default function Play() {
   const [submittedRows, setSubmittedRows] = useState<string[]>([]); // row player_ids whose grades I sent
   const [gradeProgress, setGradeProgress] = useState<{ graded: number; total: number } | null>(null);
   const [revealed, setRevealed] = useState<Record<string, Reveal>>({}); // answer_id -> disputed word reveal
-  const [lastScored, setLastScored] = useState<{ results: RoundResult[]; transfers: Transfer[] } | null>(null);
+  const [sbOpen, setSbOpen] = useState(false);
+  const [sbTab, setSbTab] = useState<'totals' | 'details'>('totals');
+  const [details, setDetails] = useState<DetailsFeed | null>(null);
   const [winnerName, setWinnerName] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [conn, setConn] = useState<'connected' | 'reconnecting' | 'offline'>('connected');
   const [waitingForPlayers, setWaitingForPlayers] = useState(false);
   const [history, setHistory] = useState<Record<string, HistoryEntry>>({});
   const [seenLetters, setSeenLetters] = useState<string[]>([]);
@@ -120,9 +127,20 @@ export default function Play() {
     const seeLetter = (letter: string) =>
       setSeenLetters((prev) => (prev.includes(letter) ? prev : [...prev, letter]));
 
+    let offlineTimer: number | null = null;
+    const clearOfflineTimer = () => { if (offlineTimer) { clearTimeout(offlineTimer); offlineTimer = null; } };
     socket.on('connect', () => {
+      clearOfflineTimer();
+      setConn('connected');
       socket.emit('join_session', { public_id: id, username: name });
     });
+    socket.on('disconnect', () => {
+      setConn('reconnecting');
+      clearOfflineTimer();
+      offlineTimer = window.setTimeout(() => setConn('offline'), 6000);
+    });
+    // reconnect_attempt deliberately does NOT reset the offline timer:
+    // endless retries would keep the banner at "reconnecting" forever.
     socket.on('join_ok', (d: { player_id: string }) => setMe(d.player_id));
     socket.on('session_state', (s: Snapshot) => {
       setSnapshot(s);
@@ -131,6 +149,9 @@ export default function Play() {
       if (s.round?.letter) seeLetter(s.round.letter);
       if (s.round?.my_answers) {
         setMyReceipts(Object.fromEntries(s.round.my_answers.map((a) => [a.category, a.text])));
+      }
+      if (s.history) {
+        setHistory(Object.fromEntries(s.history.map((h) => [h.letter, { results: h.results, transfers: h.transfers, disputed: [] }])));
       }
       if (!s.round || s.round.status !== 'grading') {
         // grading_task is re-broadcast on resume, so only drop the marker
@@ -170,7 +191,6 @@ export default function Play() {
       setSubmittedRows([]);
       setGradeProgress(null);
       setRevealed({});
-      setLastScored(null);
     });
     socket.on('letter_chosen', (d: { letter: string }) => {
       seeLetter(d.letter);
@@ -208,6 +228,7 @@ export default function Play() {
       setRevealed((prev) => ({ ...prev, [d.answer_id]: { category: d.category, text: d.text, player_name: d.player_name, disputer_name: d.disputer_name } }));
     });
     socket.on('grade_progress', (d: { graded: number; total: number }) => setGradeProgress(d));
+    socket.on('scoreboard_details', (d: DetailsFeed) => setDetails(d));
     socket.on('round_scored', (d: { results: RoundResult[]; transfers: Transfer[]; totals: Record<string, number>; letter: string }) => {
       const disputed: HistoryDispute[] = Object.entries(disputeInfoRef.current)
         .map(([answer_id, info]) => ({
@@ -218,7 +239,6 @@ export default function Play() {
       setHistory((prev) => ({ ...prev, [d.letter]: { results: d.results, transfers: d.transfers, disputed } }));
       seeLetter(d.letter);
       disputeInfoRef.current = {};
-      setLastScored({ results: d.results, transfers: d.transfers });
       setSnapshot((prev) => (prev ? { ...prev, totals: d.totals, round: prev.round ? { ...prev.round, status: 'scored' } : prev.round } : prev));
       setGradingTask(null);
       setGradeProgress(null);
@@ -277,9 +297,9 @@ export default function Play() {
       const rows: RowView[] = players.map((p) => {
         const cells = blank();
         let sum = 0;
-        for (const res of h.results) {
+          for (const res of h.results) {
           if (res.player_id !== p.id || !res.category) continue;
-          cells[res.category] = { text: res.text, points: res.points, valid: res.valid };
+          cells[res.category] = { text: res.text ?? undefined, points: res.points, valid: res.valid };
           sum += res.points;
         }
         for (const d of h.disputed) {
@@ -371,6 +391,13 @@ export default function Play() {
         </Flex>
       );
     }
+    // Scored row of another player: points only — their words stay behind
+    // Scoreboard > Details (issue #17).
+    if (c.points !== undefined) {
+      return (
+        <Text size="1" weight="bold" color={c.points > 0 ? 'green' : 'tomato'}>{c.points}</Text>
+      );
+    }
     if (c.pending) return <Text size="2" color="gray" style={{ opacity: 0.5 }}>—</Text>;
     return <Text size="2" color="gray" style={{ fontStyle: 'italic', opacity: 0.6 }}>—</Text>;
   };
@@ -456,7 +483,7 @@ export default function Play() {
                     style={{ width: '9.5rem' }}>
                     <TextField.Slot side="left">Countdown (s)</TextField.Slot>
                   </TextField.Root>
-                  <Button color="indigo" size="3" onClick={() => socketRef.current?.emit('start_game', { countdown: hostCountdown })}>
+                  <Button color="indigo" size="3" disabled={conn !== 'connected'} onClick={() => socketRef.current?.emit('start_game', { countdown: hostCountdown })}>
                     Start Game
                   </Button>
                   {snapshot.players.length < 2 && <Text size="1" color="gray">need 2+ players</Text>}
@@ -467,6 +494,15 @@ export default function Play() {
             </div>
           ) : (
             <div>
+              {conn !== 'connected' && (
+                <Callout.Root color={conn === 'offline' ? 'tomato' : 'amber'} size="1" style={{ marginBottom: '12px' }}>
+                  <Callout.Text>
+                    {conn === 'offline'
+                      ? 'Connection lost. The game paused your view — it resumes automatically when the server is back.'
+                      : 'Reconnecting to the server…'}
+                  </Callout.Text>
+                </Callout.Root>
+              )}
               <div className="topbar">
                 <Flex gap="2" wrap="wrap" align="center">
                   <Badge color="indigo" variant="solid">session {id}</Badge>
@@ -482,6 +518,22 @@ export default function Play() {
                   {gradeProgress && (
                     <Text size="1" weight="bold" color="indigo">rows graded {gradeProgress.graded}/{gradeProgress.total}</Text>
                   )}
+                  <Button
+                    size="1"
+                    variant="soft"
+                    onClick={() => {
+                      setSbOpen(true);
+                      socketRef.current?.emit('open_scoreboard_details');
+                    }}>
+                    Scoreboard
+                  </Button>
+                  <span
+                    title={`connection: ${conn}`}
+                    style={{
+                      display: 'inline-block', width: '9px', height: '9px', borderRadius: '50%',
+                      background: conn === 'connected' ? 'var(--success-9, #30a46c)' : conn === 'reconnecting' ? 'var(--amber-9, #ffb224)' : 'var(--red-9, #e54d2e)',
+                    }}
+                  />
                 </Flex>
                 <Flex gap="2" wrap="wrap" align="center" style={{ marginTop: '8px' }}>
                   {snapshot.players.map((p) => (
@@ -612,7 +664,7 @@ export default function Play() {
                         onChange={(e) => setPickLetter(e.target.value.toUpperCase().slice(0, 1))}
                         style={{ width: '5rem', textAlign: 'center', fontSize: '1.4rem', fontWeight: 800 }}
                       />
-                      <Button color="indigo" size="3" onClick={() => { socketRef.current?.emit('pick_letter', { letter: pickLetter }); setPickLetter(''); }}>
+                      <Button color="indigo" size="3" disabled={conn !== 'connected'} onClick={() => { socketRef.current?.emit('pick_letter', { letter: pickLetter }); setPickLetter(''); }}>
                         Pick
                       </Button>
                     </Flex>
@@ -650,10 +702,10 @@ export default function Play() {
                                     if (e.key === 'Enter') socketRef.current?.emit('submit_answer', { category: key, text: cells[key] ?? '' });
                                   }}
                                 />
-                                <Button size="2" color="indigo"
-                                  onClick={() => socketRef.current?.emit('submit_answer', { category: key, text: cells[key] ?? '' })}>
-                                  File
-                                </Button>
+                               <Button size="2" color="indigo" disabled={conn !== 'connected'}
+                                 onClick={() => socketRef.current?.emit('submit_answer', { category: key, text: cells[key] ?? '' })}>
+                                 File
+                               </Button>
                               </Flex>
                             )}
                           </Card>
@@ -727,7 +779,7 @@ export default function Play() {
                                   ))}
                                 </Flex>
                                 {!done && (
-                                  <Button size="2" color="indigo" disabled={!allDecided}
+                                  <Button size="2" color="indigo" disabled={!allDecided || conn !== 'connected'}
                                     onClick={() => {
                                       const grades: Record<string, boolean> = {};
                                       for (const a of row.answers) grades[a.answer_id] = myGrades[a.answer_id] ?? false;
@@ -776,6 +828,111 @@ export default function Play() {
             </div>
           )}
         </Card>
+        {snapshot && (
+        <Dialog.Root
+          open={sbOpen}
+          onOpenChange={(o) => {
+            setSbOpen(o);
+            if (o) {
+              socketRef.current?.emit('open_scoreboard_details');
+            } else {
+              socketRef.current?.emit('close_scoreboard_details');
+              setDetails(null);
+            }
+          }}>
+          <Dialog.Content style={{ maxWidth: '780px', maxHeight: '85vh', overflowY: 'auto' }}>
+            <Dialog.Title>Scoreboard</Dialog.Title>
+            <Dialog.Description>
+              Totals are settled through the last scored round. Other players&apos; words only appear under Details.
+            </Dialog.Description>
+            <Tabs.Root value={sbTab} onValueChange={(v) => setSbTab(v as 'totals' | 'details')}>
+              <Tabs.List style={{ marginBottom: '10px' }}>
+                <Tabs.Trigger value="totals">Totals</Tabs.Trigger>
+                <Tabs.Trigger value="details">Details</Tabs.Trigger>
+              </Tabs.List>
+              <Tabs.Content value="totals">
+                <Text size="1" color="gray" style={{ display: 'block', marginBottom: '8px' }}>
+                  settled through round {snapshot?.settled?.rounds ?? 0}
+                  {snapshot?.settled?.letter ? ` (letter ${snapshot.settled.letter.toUpperCase()})` : ''}
+                </Text>
+                <Table.Root size="1" variant="surface">
+                  <Table.Header>
+                    <Table.Row>
+                      <Table.ColumnHeaderCell>#</Table.ColumnHeaderCell>
+                      <Table.ColumnHeaderCell>Player</Table.ColumnHeaderCell>
+                      <Table.ColumnHeaderCell>Total</Table.ColumnHeaderCell>
+                    </Table.Row>
+                  </Table.Header>
+                  <Table.Body>
+                    {[...snapshot.players]
+                      .sort((a, b) => (snapshot.totals[b.id] ?? 0) - (snapshot.totals[a.id] ?? 0))
+                      .map((p, i) => (
+                        <Table.Row key={p.id}>
+                          <Table.Cell>{i + 1}</Table.Cell>
+                          <Table.Cell>{p.name}</Table.Cell>
+                          <Table.Cell>{snapshot.totals[p.id] ?? 0}</Table.Cell>
+                        </Table.Row>
+                      ))}
+                  </Table.Body>
+                </Table.Root>
+              </Tabs.Content>
+              <Tabs.Content value="details">
+                {!details ? (
+                  <Text size="2" color="gray">Loading…</Text>
+                ) : details.rounds.length === 0 ? (
+                  <Text size="2" color="gray">No finished rounds yet.</Text>
+                ) : (
+                  details.rounds.map((r) => {
+                    const disputedIds = new Set(r.disputes.map((d) => d.answer_id));
+                    const byName = new Map(r.disputes.map((d) => [d.answer_id, d.disputer_name]));
+                    return (
+                      <div key={r.letter ?? '?'} style={{ marginBottom: '16px' }}>
+                        <Heading size="3" style={{ marginBottom: '6px' }}>
+                          Letter {r.letter ? r.letter.toUpperCase() : '?'}
+                        </Heading>
+                        <Table.Root size="1" variant="surface">
+                          <Table.Header>
+                            <Table.Row>
+                              <Table.ColumnHeaderCell>Player</Table.ColumnHeaderCell>
+                              {CATEGORIES.map((c) => (
+                                <Table.ColumnHeaderCell key={c.key}>{c.label}</Table.ColumnHeaderCell>
+                              ))}
+                            </Table.Row>
+                          </Table.Header>
+                          <Table.Body>
+                            {snapshot.players.map((p) => (
+                              <Table.Row key={p.id}>
+                                <Table.Cell>{p.name}</Table.Cell>
+                                {CATEGORIES.map((c) => {
+                                  const res = r.results.find((x) => x.player_id === p.id && x.category === c.key);
+                                  if (!res) return <Table.Cell key={c.key}><Text size="1" color="gray" style={{ opacity: 0.6 }}>—</Text></Table.Cell>;
+                                  return (
+                                    <Table.Cell key={c.key}>
+                                      <Flex gap="1" align="center" wrap="wrap">
+                                        <Text size="1">{res.text}</Text>
+                                        <Text size="1" weight="bold" color={res.points > 0 ? 'green' : 'tomato'}>{res.points}</Text>
+                                        {disputedIds.has(res.answer_id) && (
+                                          <Badge size="1" color="tomato" variant="solid">
+                                            DISPUTED · {byName.get(res.answer_id)}
+                                          </Badge>
+                                        )}
+                                      </Flex>
+                                    </Table.Cell>
+                                  );
+                                })}
+                              </Table.Row>
+                            ))}
+                          </Table.Body>
+                        </Table.Root>
+                      </div>
+                    );
+                  })
+                )}
+              </Tabs.Content>
+            </Tabs.Root>
+          </Dialog.Content>
+        </Dialog.Root>
+        )}
       </Container>
     </div>
   );
