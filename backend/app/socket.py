@@ -17,7 +17,8 @@ Client -> server events:
 Server -> client events:
     session_state    full snapshot (state, players, totals, active round w/ live submissions)
     player_joined    {player_id, display_name}      to room
-    host_changed     {player_id, display_name}      to room (host migration)
+    player_left      {player_id}                    to room (all sockets gone; away badge)
+    host_changed     {player_id, display_name}      to room (host migration, after grace)
     round_started    {round_id, picker_id, picker_name, countdown_seconds, letter?}
     letter_chosen    {round_id, letter}             to room
     countdown_started {round_id, ends_at}           to room (first submission starts it)
@@ -77,6 +78,53 @@ _player_sids: dict[str, set[str]] = {}
 # before acting, so a stale task after a restart or game end is a harmless
 # no-op. Grading has NO deadline (rules v2): the host can force-end it.
 _timers: dict[str, asyncio.Task] = {}
+
+# Host migration grace: a disconnected host keeps the crown for this many
+# seconds so a page refresh or brief network drop does not hand it over.
+_HOST_GRACE_SECONDS = 10.0
+_host_grace_tasks: dict[str, asyncio.Task] = {}
+
+
+def _cancel_host_migration(player_id: str) -> None:
+    task = _host_grace_tasks.pop(player_id, None)
+    if task and not task.done():
+        task.cancel()
+
+
+def _schedule_host_migration(player_id: str) -> None:
+    _cancel_host_migration(player_id)
+    _host_grace_tasks[player_id] = asyncio.create_task(_migrate_host_after_grace(player_id))
+
+
+async def _migrate_host_after_grace(player_id: str) -> None:
+    try:
+        await asyncio.sleep(_HOST_GRACE_SECONDS)
+    except asyncio.CancelledError:
+        return
+    _host_grace_tasks.pop(player_id, None)
+    if _connected(player_id):  # reconnected within the grace window
+        return
+    db = SessionLocal()
+    try:
+        player = db.get(models.Player, uuid.UUID(player_id))
+        if player is None or not player.is_host:
+            return
+        session = db.get(models.Session, player.session_id)
+        # Longest-connected player takes over.
+        candidates = db.query(models.Player).filter(
+            models.Player.session_id == session.id,
+            models.Player.id != player.id,
+        ).order_by(models.Player.joined_at.asc()).all()
+        for candidate in candidates:
+            if _connected(candidate.id):
+                player.is_host = False
+                candidate.is_host = True
+                db.commit()
+                await _emit_room_event(db, session, "host_changed", {"player_id": str(candidate.id), "display_name": candidate.display_name})
+                await _session_state(db, session, _room(session))
+                break
+    finally:
+        db.close()
 
 
 def _room(session) -> str:
@@ -261,17 +309,12 @@ async def disconnect(sid):
             if player is None:
                 return
             session = db.get(models.Session, player.session_id)
-            # Host migration: longest-connected player takes over.
+            # Tell the room this player went away (roster row flips to "(away)").
+            await _emit_room_event(db, session, "player_left", {"player_id": player_id})
+            # Host migration waits a grace period so a quick refresh does not
+            # hand the crown over; a rejoin cancels it.
             if player.is_host:
-                candidates = db.query(models.Player).filter(models.Player.session_id == session.id, models.Player.id != player.id).order_by(models.Player.joined_at.asc()).all()
-                for candidate in candidates:
-                    if _connected(candidate.id):
-                        player.is_host = False
-                        candidate.is_host = True
-                        db.commit()
-                        await _emit_room_event(db, session, "host_changed", {"player_id": str(candidate.id), "display_name": candidate.display_name})
-                        await _session_state(db, session, _room(session))
-                        break
+                _schedule_host_migration(player_id)
         finally:
             db.close()
 
@@ -288,6 +331,7 @@ async def join_session(sid, data):
             return
         await _lazy_advance(db, session)
         player = game.get_or_create_player(db, session, username)
+        _cancel_host_migration(str(player.id))  # rejoin within grace keeps host
         if session.state == "waiting" and not any(p.is_host for p in db.query(models.Player).filter(models.Player.session_id == session.id).all()):
             player.is_host = True
         db.commit()

@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import Head from 'next/head';
 import { useRouter } from 'next/router';
+import { Heading, Card, Container, TextField, Button, Text } from '@radix-ui/themes';
+import { ArrowRightIcon } from '@radix-ui/react-icons';
 
 export default function JoinGame() {
   const router = useRouter();
@@ -13,55 +15,59 @@ export default function JoinGame() {
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-blue-50 to-indigo-100">
+    <div className="app-shell">
       <Head>
         <title>Join Game - Brain Tester</title>
         <meta name="description" content="Join an existing word game session" />
       </Head>
 
-      <main className="container mx-auto px-4 py-8">
-        <header className="text-center mb-12">
-          <h1 className="text-4xl font-bold text-indigo-800 mb-2">Join Game</h1>
-          <p className="text-lg text-gray-600">Connect to an existing game session</p>
-        </header>
+      <Container size="1" py="9">
+        <Heading size="8" align="center" style={{ marginBottom: '4px' }}>
+          Join Game
+        </Heading>
+        <Text size="3" color="gray" align="center" style={{ display: 'block', marginBottom: '24px' }}>
+          Connect to an existing game session
+        </Text>
 
-        <div className="max-w-md mx-auto bg-white rounded-xl shadow-md p-8">
-          <div className="mb-6">
-            <label className="block text-gray-700 text-sm font-bold mb-2" htmlFor="gameId">
+        <Card size="3" style={{ maxWidth: '26rem', margin: '0 auto' }}>
+          <div style={{ marginBottom: '16px' }}>
+            <Text as="label" size="2" weight="bold" htmlFor="gameId" style={{ display: 'block', marginBottom: '6px' }}>
               Game ID
-            </label>
-            <input
+            </Text>
+            <TextField.Root
               id="gameId"
-              type="text"
-              className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              size="3"
+              autoFocus
               placeholder="Enter game ID"
               value={gameId}
               onChange={(e) => setGameId(e.target.value)}
             />
           </div>
 
-          <div className="mb-6">
-            <label className="block text-gray-700 text-sm font-bold mb-2" htmlFor="playerName">
+          <div style={{ marginBottom: '16px' }}>
+            <Text as="label" size="2" weight="bold" htmlFor="playerName" style={{ display: 'block', marginBottom: '6px' }}>
               Your Name
-            </label>
-            <input
+            </Text>
+            <TextField.Root
               id="playerName"
-              type="text"
-              className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              size="3"
               placeholder="Enter your name"
               value={playerName}
               onChange={(e) => setPlayerName(e.target.value)}
             />
           </div>
 
-          <button
+          <Button
             onClick={handleJoinGame}
-            className="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-4 rounded-md transition duration-300"
+            color="grass"
+            size="3"
+            radius="full"
+            style={{ width: '100%' }}
           >
-            Join Game
-          </button>
-        </div>
-      </main>
+            Join Game <ArrowRightIcon />
+          </Button>
+        </Card>
+      </Container>
     </div>
   );
 }

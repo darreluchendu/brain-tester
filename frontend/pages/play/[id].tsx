@@ -1,16 +1,23 @@
-// pages/play/[id].tsx — the live game room, rules v2, driven entirely by
-// Socket.IO events. Four cells per round (Name/Animal/Place/Thing), words
-// hidden while submitting and grading, one marker per player ROW with a
-// private grading task, blind disputes during grading (the dispute act
-// reveals the word), host force-end. Every screen state is derived from the
-// server's session_state snapshot plus the event feed, so a refresh or
-// reconnect resumes without client-side game logic.
+// pages/play/[id].tsx — the live game room, rules v2, Variant A ledger board.
+// Driven entirely by Socket.IO events (no client-side game logic): the server
+// snapshot + event feed decide everything, so a refresh or reconnect resumes.
+// The ledger board shows one row per player per letter — scored letters stay
+// visible (word + points), the live round follows the v2 visibility rules
+// (own row, the marker's private grading view, dispute reveals), the A–Z
+// strip tracks letters used/live/remaining, and the sticky top bar carries
+// the session/round/letter/phase chips plus running totals and dispute
+// budgets. Dispute buttons sit on the row of the hidden cell they dispute.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Head from 'next/head';
 import { useRouter } from 'next/router';
 import { io, type Socket } from 'socket.io-client';
+import {
+  Badge, Button, Callout, Card, Container, Flex, Grid, Heading, Kbd, Text, TextField, Table,
+} from '@radix-ui/themes';
+import { CheckIcon, CopyIcon, PersonIcon, StarFilledIcon } from '@radix-ui/react-icons';
 
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:8000';
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
 type Category = 'name' | 'animal' | 'place' | 'thing';
 const CATEGORIES: { key: Category; label: string }[] = [
@@ -44,10 +51,29 @@ type Snapshot = {
 };
 type GraderAnswer = { answer_id: string; category: Category; text: string; suggestion: boolean };
 type GraderRow = { player_id: string; player_name: string; grader_id: string | null; grader_name: string | null; answers: GraderAnswer[] };
-type Callout = { target_player_id: string; target_name: string; grader_id: string | null; grader_name: string | null };
+type CalloutAssignment = { target_player_id: string; target_name: string; grader_id: string | null; grader_name: string | null };
 type RoundResult = { answer_id: string; player_id: string; category: Category | null; text: string; valid: boolean; points: number };
 type Transfer = { upheld: boolean; winner_id: string; loser_id: string; points: number };
 type Reveal = { category: Category; text: string; player_name: string; disputer_name: string };
+// Client-side ledger history: round_scored events are folded into this map so
+// past letters stay on the board. No server payload was changed — `letter`
+// already rides along on round_scored.
+type HistoryDispute = { player_id: string; category: Category; text: string; disputer_name: string };
+type HistoryEntry = { results: RoundResult[]; transfers: Transfer[]; disputed: HistoryDispute[] };
+// Ledger board view models.
+type CellView = {
+  text?: string;
+  hidden?: boolean;      // filed but not visible to me (v2 hiding rules)
+  pending?: boolean;     // live round, nothing filed in this cell yet
+  points?: number;       // scored points (history rows)
+  valid?: boolean;
+  suggestion?: boolean;  // validator suggestion — marker view only
+  disputed?: boolean;
+  revealBy?: string;     // disputer name on a revealed/disputed cell
+  answer_id?: string;    // set when an in-row Dispute button is allowed
+};
+type RowView = { player: PlayerInfo; cells: Record<Category, CellView>; roundPts: number | null; delta?: number };
+type LetterGroup = { letter: string; live: boolean; rows: RowView[] };
 
 export default function Play() {
   const router = useRouter();
@@ -62,7 +88,7 @@ export default function Play() {
   const [pickLetter, setPickLetter] = useState('');
   const [hostCountdown, setHostCountdown] = useState(30);
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
-  const [callouts, setCallouts] = useState<Callout[]>([]);
+  const [callouts, setCallouts] = useState<CalloutAssignment[]>([]);
   const [gradingTask, setGradingTask] = useState<GraderRow[] | null>(null);
   const [myGrades, setMyGrades] = useState<Record<string, boolean>>({});
   const [submittedRows, setSubmittedRows] = useState<string[]>([]); // row player_ids whose grades I sent
@@ -70,7 +96,12 @@ export default function Play() {
   const [revealed, setRevealed] = useState<Record<string, Reveal>>({}); // answer_id -> disputed word reveal
   const [lastScored, setLastScored] = useState<{ results: RoundResult[]; transfers: Transfer[] } | null>(null);
   const [winnerName, setWinnerName] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [waitingForPlayers, setWaitingForPlayers] = useState(false);
+  const [history, setHistory] = useState<Record<string, HistoryEntry>>({});
+  const [seenLetters, setSeenLetters] = useState<string[]>([]);
+  const disputeInfoRef = useRef<Record<string, { category: Category; text: string; disputer_name: string }>>({});
+  const subsRef = useRef<Submission[]>([]);
 
   useEffect(() => {
     if (!id) return;
@@ -86,6 +117,9 @@ export default function Play() {
       countdown_seconds: 30, countdown_end_at: null, submissions: [], disputes: [], ...patch,
     });
 
+    const seeLetter = (letter: string) =>
+      setSeenLetters((prev) => (prev.includes(letter) ? prev : [...prev, letter]));
+
     socket.on('connect', () => {
       socket.emit('join_session', { public_id: id, username: name });
     });
@@ -93,6 +127,8 @@ export default function Play() {
     socket.on('session_state', (s: Snapshot) => {
       setSnapshot(s);
       setWaitingForPlayers(false);
+      subsRef.current = s.round?.submissions ?? [];
+      if (s.round?.letter) seeLetter(s.round.letter);
       if (s.round?.my_answers) {
         setMyReceipts(Object.fromEntries(s.round.my_answers.map((a) => [a.category, a.text])));
       }
@@ -105,8 +141,27 @@ export default function Play() {
         setGradeProgress(null);
       }
     });
+    // Live roster: joins/departures/host changes between snapshots.
+    socket.on('player_joined', (d: { player_id: string; display_name: string }) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const existing = prev.players.find((p) => p.id === d.player_id);
+        if (existing) {
+          return { ...prev, players: prev.players.map((p) => (p.id === d.player_id ? { ...p, connected: true, name: d.display_name } : p)) };
+        }
+        return { ...prev, players: [...prev.players, { id: d.player_id, name: d.display_name, is_host: false, connected: true }] };
+      });
+    });
+    socket.on('player_left', (d: { player_id: string }) => {
+      setSnapshot((prev) => (prev ? { ...prev, players: prev.players.map((p) => (p.id === d.player_id ? { ...p, connected: false } : p)) } : prev));
+    });
+    socket.on('host_changed', (d: { player_id: string }) => {
+      setSnapshot((prev) => (prev ? { ...prev, players: prev.players.map((p) => ({ ...p, is_host: p.id === d.player_id })) } : prev));
+    });
     socket.on('round_started', (d: { round_id: string; picker_id: string; picker_name: string; countdown_seconds: number }) => {
       setSnapshot((prev) => (prev ? { ...prev, round: freshRound({ id: d.round_id, picker_id: d.picker_id, picker_name: d.picker_name, countdown_seconds: d.countdown_seconds }) } : prev));
+      subsRef.current = [];
+      disputeInfoRef.current = {};
       setMyReceipts({});
       setCells({});
       setCallouts([]);
@@ -117,22 +172,28 @@ export default function Play() {
       setRevealed({});
       setLastScored(null);
     });
-    socket.on('letter_chosen', (d: { letter: string }) =>
-      patchRound((r) => ({ ...r, letter: d.letter, status: 'submitting' })));
+    socket.on('letter_chosen', (d: { letter: string }) => {
+      seeLetter(d.letter);
+      patchRound((r) => ({ ...r, letter: d.letter, status: 'submitting' }));
+    });
     socket.on('countdown_started', (d: { ends_at: string }) =>
       patchRound((r) => ({ ...r, countdown_end_at: d.ends_at, status: 'submitting' })));
     socket.on('countdown_updated', (d: { countdown_seconds: number }) =>
       patchRound((r) => ({ ...r, countdown_seconds: d.countdown_seconds })));
-    socket.on('submission', (d: { round_id: string; answer_id: string; player_id: string; name: string; category: Category }) =>
+    socket.on('submission', (d: { round_id: string; answer_id: string; player_id: string; name: string; category: Category }) => {
+      if (!subsRef.current.some((s) => s.answer_id === d.answer_id)) {
+        subsRef.current = [...subsRef.current, { answer_id: d.answer_id, player_id: d.player_id, name: d.name, category: d.category }];
+      }
       patchRound((r) => (r.submissions.some((s) => s.answer_id === d.answer_id) ? r : {
         ...r,
         submissions: [...r.submissions, { answer_id: d.answer_id, player_id: d.player_id, name: d.name, category: d.category }],
-      })));
+      }));
+    });
     socket.on('submission_ok', (d: { category: Category; text: string }) => {
       setMyReceipts((prev) => ({ ...prev, [d.category]: d.text }));
       setCells((prev) => ({ ...prev, [d.category]: '' }));
     });
-    socket.on('grading_started', (d: { callouts: Callout[] }) => {
+    socket.on('grading_started', (d: { callouts: CalloutAssignment[] }) => {
       setCallouts(d.callouts);
       patchRound((r) => ({ ...r, status: 'grading' }));
     });
@@ -142,11 +203,21 @@ export default function Play() {
       setSubmittedRows([]);
     });
     socket.on('dispute_raised', (d: { answer_id: string; category: Category; text: string; disputer_id: string; disputer_name: string; player_name: string }) => {
+      disputeInfoRef.current[d.answer_id] = { category: d.category, text: d.text, disputer_name: d.disputer_name };
       patchRound((r) => (r.disputes.some((x) => x.answer_id === d.answer_id) ? r : { ...r, disputes: [...r.disputes, { answer_id: d.answer_id, disputer_id: d.disputer_id }] }));
       setRevealed((prev) => ({ ...prev, [d.answer_id]: { category: d.category, text: d.text, player_name: d.player_name, disputer_name: d.disputer_name } }));
     });
     socket.on('grade_progress', (d: { graded: number; total: number }) => setGradeProgress(d));
-    socket.on('round_scored', (d: { results: RoundResult[]; transfers: Transfer[]; totals: Record<string, number> }) => {
+    socket.on('round_scored', (d: { results: RoundResult[]; transfers: Transfer[]; totals: Record<string, number>; letter: string }) => {
+      const disputed: HistoryDispute[] = Object.entries(disputeInfoRef.current)
+        .map(([answer_id, info]) => ({
+          player_id: subsRef.current.find((s) => s.answer_id === answer_id)?.player_id ?? '',
+          category: info.category, text: info.text, disputer_name: info.disputer_name,
+        }))
+        .filter((x) => x.player_id);
+      setHistory((prev) => ({ ...prev, [d.letter]: { results: d.results, transfers: d.transfers, disputed } }));
+      seeLetter(d.letter);
+      disputeInfoRef.current = {};
       setLastScored({ results: d.results, transfers: d.transfers });
       setSnapshot((prev) => (prev ? { ...prev, totals: d.totals, round: prev.round ? { ...prev.round, status: 'scored' } : prev.round } : prev));
       setGradingTask(null);
@@ -186,439 +257,526 @@ export default function Play() {
 
   const iAmHost = !!snapshot?.players?.find((p) => p.id === me)?.is_host;
   const round = snapshot?.round ?? null;
-  const filled = useMemo(() => {
-    const set = new Set<string>();
-    for (const s of round?.submissions ?? []) set.add(`${s.player_id}:${s.category}`);
-    return set;
-  }, [round?.submissions]);
   const iDisputedThisRound = !!round?.disputes?.some((d) => d.disputer_id === me);
+  const roundNo = seenLetters.length + (round && round.status === 'picking' ? 1 : 0);
 
-  const ledger = useMemo(() => {
-    if (!lastScored || !snapshot) return [];
-    return snapshot.players.map((p) => {
-      const mine = lastScored.results.filter((r) => r.player_id === p.id);
-      const perCat: Record<string, { points: number; valid: boolean }> = {};
-      for (const r of mine) {
-        const key = r.category ?? '?';
-        perCat[key] = { points: (perCat[key]?.points ?? 0) + r.points, valid: (perCat[key]?.valid ?? false) || r.valid };
-      }
-      const total = mine.reduce((sum, r) => sum + r.points, 0);
-      return { player: p, perCat, total };
-    });
-  }, [lastScored, snapshot]);
+  // The ledger board: one group per letter (history in play order, then the
+  // live round). Visibility per v2 rules — own row, the marker's private
+  // grading view (with validator suggestion chips), dispute reveals; scored
+  // history rows show every word + points.
+  const ledger = useMemo<LetterGroup[]>(() => {
+    if (!snapshot) return [];
+    const players = snapshot.players;
+    const r = snapshot.round;
+    const groups: LetterGroup[] = [];
+    const blank = (): Record<Category, CellView> => ({ name: {}, animal: {}, place: {}, thing: {} });
+
+    for (const letter of seenLetters) {
+      const h = history[letter];
+      if (!h) continue;
+      const rows: RowView[] = players.map((p) => {
+        const cells = blank();
+        let sum = 0;
+        for (const res of h.results) {
+          if (res.player_id !== p.id || !res.category) continue;
+          cells[res.category] = { text: res.text, points: res.points, valid: res.valid };
+          sum += res.points;
+        }
+        for (const d of h.disputed) {
+          if (d.player_id === p.id && cells[d.category]?.text !== undefined) {
+            cells[d.category] = { ...cells[d.category], disputed: true, revealBy: d.disputer_name };
+          }
+        }
+        let delta = 0;
+        for (const t of h.transfers) {
+          if (t.winner_id === p.id) delta += t.points;
+          if (t.loser_id === p.id) delta -= t.points;
+        }
+        return { player: p, cells, roundPts: sum + delta, delta: delta !== 0 ? delta : undefined };
+      });
+      groups.push({ letter, live: false, rows });
+    }
+
+    if (r && r.letter && r.status !== 'scored') {
+      const markerRows = new Map<string, GraderRow>();
+      if (r.status === 'grading' && gradingTask) for (const gr of gradingTask) markerRows.set(gr.player_id, gr);
+      const iDisputed = !!r.disputes.some((d) => d.disputer_id === me);
+      const rows: RowView[] = players.map((p) => {
+        const cells = blank();
+        for (const { key } of CATEGORIES) {
+          const sub = r.submissions.find((s) => s.player_id === p.id && s.category === key);
+          const disp = sub ? r.disputes.find((d) => d.answer_id === sub.answer_id) : undefined;
+          const rev = sub ? revealed[sub.answer_id] : undefined;
+          if (p.id === me) {
+            const text = r.my_answers?.find((a) => a.category === key)?.text ?? myReceipts[key];
+            cells[key] = text ? { text, disputed: !!disp, revealBy: disp ? rev?.disputer_name : undefined } : { pending: true };
+          } else if (markerRows.has(p.id)) {
+            const g = markerRows.get(p.id)!.answers.find((a) => a.category === key);
+            cells[key] = g
+              ? { text: g.text, suggestion: g.suggestion, disputed: !!disp, revealBy: rev?.disputer_name }
+              : { pending: true };
+          } else if (rev) {
+            cells[key] = { text: rev.text, disputed: true, revealBy: rev.disputer_name };
+          } else if (sub) {
+            const disputable = r.status === 'grading' && !disp && !iDisputed;
+            cells[key] = { hidden: true, answer_id: disputable ? sub.answer_id : undefined };
+          } else {
+            cells[key] = { pending: true };
+          }
+        }
+        return { player: p, cells, roundPts: null };
+      });
+      groups.push({ letter: r.letter, live: true, rows });
+    }
+    return groups;
+  }, [snapshot, seenLetters, history, gradingTask, revealed, me, myReceipts]);
+
+  // One ledger cell: scored word+points, marker-view word+suggestion, hidden
+  // chip with an in-row Dispute button, revealed dispute, pending, blank.
+  const renderCell = (c: CellView) => {
+    if (c.text !== undefined) {
+      return (
+        <Flex gap="1" align="center" wrap="wrap" style={{ whiteSpace: 'nowrap' }}>
+          <Text size="2" weight={c.valid ? 'medium' : undefined} color={c.valid === false ? 'tomato' : c.valid ? 'green' : undefined}>
+            {c.text}
+          </Text>
+          {c.points !== undefined && (
+            <Text size="1" weight="bold" color={c.points > 0 ? 'green' : 'tomato'}>{c.points}</Text>
+          )}
+          {c.suggestion !== undefined && (
+            <Badge size="1" color={c.suggestion ? 'grass' : 'tomato'} variant="soft">
+              {c.suggestion ? '✓ ok' : '✗ invalid'}
+            </Badge>
+          )}
+          {c.disputed && (
+            <Badge size="1" color="tomato" variant="solid">
+              DISPUTED{c.revealBy ? ` · ${c.revealBy}` : ''}
+            </Badge>
+          )}
+        </Flex>
+      );
+    }
+    if (c.hidden) {
+      return (
+        <Flex gap="1" align="center">
+          <Text size="1" color="gray" style={{ border: '1px dashed var(--gray-a6)', borderRadius: '4px', padding: '1px 6px' }}>
+            hidden
+          </Text>
+          {c.answer_id && (
+            <Button size="1" color="orange" variant="soft" radius="full"
+              onClick={() => socketRef.current?.emit('dispute_answer', { answer_id: c.answer_id })}>
+              Dispute
+            </Button>
+          )}
+        </Flex>
+      );
+    }
+    if (c.pending) return <Text size="2" color="gray" style={{ opacity: 0.5 }}>—</Text>;
+    return <Text size="2" color="gray" style={{ fontStyle: 'italic', opacity: 0.6 }}>—</Text>;
+  };
+
+  const hint = (() => {
+    if (!round) return waitingForPlayers ? 'No player is connected to pick the next letter — waiting…' : 'Waiting for the next round…';
+    switch (round.status) {
+      case 'picking':
+        return round.picker_id === me ? 'You are picking the next letter — type it and hit Pick.' : `${round.picker_name} is picking a letter…`;
+      case 'submitting':
+        return 'File your four cells before the clock runs out — words stay hidden from everyone.';
+      case 'grading':
+        return 'Markers grade their assigned rows privately. Disputes are open: one blind dispute per player.';
+      case 'scored':
+        return 'Round scored — the next letter is being picked…';
+      default:
+        return '';
+    }
+  })();
+
+  const phaseLabel = !round
+    ? 'connecting…'
+    : round.status === 'picking' ? 'picking' : round.status === 'submitting' ? 'filing cells' : round.status === 'grading' ? 'grading' : 'scored';
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-blue-50 to-indigo-100">
+    <div className="app-shell">
       <Head>
         <title>Word Game — {id}</title>
         <meta name="description" content="Live multiplayer word game session" />
       </Head>
-      <main className="container mx-auto px-4 py-8">
-        <div className="max-w-4xl mx-auto bg-white rounded-xl shadow-md p-8">
-          {errorMsg && <div className="bg-red-100 text-red-800 p-2 rounded mb-4">{errorMsg}</div>}
+      <Container size="3" py="5">
+        <Card size="3">
+          {errorMsg && (
+            <div style={{ marginBottom: '12px' }}>
+              <Callout.Root color="tomato" size="1"><Callout.Text>{errorMsg}</Callout.Text></Callout.Root>
+            </div>
+          )}
           {!snapshot ? (
-            <p className="text-center text-gray-500">Connecting to session {id}…</p>
+            <Flex align="center" justify="center" style={{ padding: '48px 0' }}>
+              <Text size="3" color="gray">Connecting to session {id}…</Text>
+            </Flex>
+          ) : snapshot.state === 'waiting' ? (
+            <div>
+              <Heading size="6" style={{ marginBottom: '16px' }}>
+                Lobby — session <Kbd>{id}</Kbd>{' '}
+                <Button
+                  size="1"
+                  variant="soft"
+                  color="indigo"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(String(id));
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 2000);
+                    } catch { /* clipboard unavailable */ }
+                  }}
+                >
+                  <CopyIcon /> {copied ? 'Copied' : 'Copy code'}
+                </Button>
+              </Heading>
+              <Flex direction="column" gap="2" style={{ marginBottom: '24px' }}>
+                {snapshot.players.map((p) => (
+                  <Flex key={p.id} justify="between" align="center" className="lobby-row">
+                    <Flex gap="2" align="center">
+                      <PersonIcon color="var(--indigo-9)" />
+                      <Text weight="medium">{p.name}</Text>
+                      {p.is_host && <Badge color="indigo" variant="soft" size="1">host</Badge>}
+                      {!p.connected && <Text size="1" color="gray">(away)</Text>}
+                    </Flex>
+                    <Badge color="indigo" variant="solid" size="2">{snapshot.totals[p.id] ?? 0} pts</Badge>
+                  </Flex>
+                ))}
+              </Flex>
+              {iAmHost ? (
+                <Flex gap="4" align="center" wrap="wrap">
+                  <TextField.Root
+                    size="2"
+                    type="number"
+                    min={5}
+                    max={300}
+                    value={hostCountdown}
+                    onChange={(e) => setHostCountdown(Number(e.target.value))}
+                    style={{ width: '9.5rem' }}>
+                    <TextField.Slot side="left">Countdown (s)</TextField.Slot>
+                  </TextField.Root>
+                  <Button color="indigo" size="3" onClick={() => socketRef.current?.emit('start_game', { countdown: hostCountdown })}>
+                    Start Game
+                  </Button>
+                  {snapshot.players.length < 2 && <Text size="1" color="gray">need 2+ players</Text>}
+                </Flex>
+              ) : (
+                <Text color="gray">Waiting for the host to start…</Text>
+              )}
+            </div>
           ) : (
-            <>
-              {snapshot.state === 'waiting' && (
-                <div>
-                  <h2 className="text-2xl font-bold text-gray-800 mb-4">Lobby — session {id}</h2>
-                  <ul className="space-y-2 mb-6">
-                    {snapshot.players.map((p) => (
-                      <li key={p.id} className="flex justify-between items-center bg-blue-50 rounded p-2">
-                        <span className="font-medium">
-                          {p.name}
-                          {p.is_host && <span className="ml-2 text-xs bg-indigo-600 text-white px-2 py-0.5 rounded">host</span>}
-                          {!p.connected && <span className="ml-2 text-xs text-gray-400">(away)</span>}
-                        </span>
-                        <span className="bg-indigo-100 px-3 py-1 rounded font-bold">{snapshot.totals[p.id] ?? 0} pts</span>
-                      </li>
+            <div>
+              <div className="topbar">
+                <Flex gap="2" wrap="wrap" align="center">
+                  <Badge color="indigo" variant="solid">session {id}</Badge>
+                  <Badge color="gray" variant="soft">round {roundNo}/26</Badge>
+                  <Badge color="amber" variant="solid">letter {round?.letter ? round.letter.toUpperCase() : '—'}</Badge>
+                  {round?.picker_name && (
+                    <Badge color="gray" variant="soft">picker: {round.picker_name}</Badge>
+                  )}
+                  <Badge color="indigo" variant="solid">
+                    {phaseLabel}
+                    {secondsLeft !== null && round?.status === 'submitting' ? ` · ${secondsLeft}s` : ''}
+                  </Badge>
+                  {gradeProgress && (
+                    <Text size="1" weight="bold" color="indigo">rows graded {gradeProgress.graded}/{gradeProgress.total}</Text>
+                  )}
+                </Flex>
+                <Flex gap="2" wrap="wrap" align="center" style={{ marginTop: '8px' }}>
+                  {snapshot.players.map((p) => (
+                    <Badge key={p.id} color={p.id === me ? 'indigo' : 'gray'} variant={p.id === me ? 'solid' : 'soft'}>
+                      {p.name}: {snapshot.totals[p.id] ?? 0}
+                    </Badge>
+                  ))}
+                  {round?.status === 'grading' && snapshot.players.map((p) => (
+                    <Badge key={`d:${p.id}`} color="orange" variant="soft" size="1">
+                      {p.name} disputes: {Math.max(0, 1 - round.disputes.filter((d) => d.disputer_id === p.id).length)} left
+                    </Badge>
+                  ))}
+                </Flex>
+              </div>
+              {/* A–Z progress strip: used / live / remaining */}
+              <Flex gap="1" wrap="wrap" style={{ marginBottom: '12px' }}>
+                {ALPHABET.map((L) => {
+                  const live = round?.letter === L && round.status !== 'scored';
+                  const done = seenLetters.includes(L) && !live;
+                  return (
+                    <span key={L} className={`tile${live ? ' tile-live' : done ? ' tile-done' : ''}`}>
+                      {L}
+                    </span>
+                  );
+                })}
+              </Flex>
+
+              {/* one-line phase action hint */}
+              <Text size="2" color="gray" style={{ display: 'block', marginBottom: '10px' }}>{hint}</Text>
+
+              {round?.status === 'grading' && callouts.length > 0 && (
+                <div style={{ marginBottom: '12px' }}>
+                  <Callout.Root color="indigo" size="1">
+                    <Callout.Text>
+                    <Text as="span" weight="bold">Assignments: </Text>
+                    {callouts.map((c, i) => (
+                      <Text as="span" key={`${c.target_player_id}:${c.grader_id}`} size="1">
+                        {i > 0 ? ' · ' : ''}
+                        {c.grader_name ?? 'validator'} grades {c.target_name}&apos;s row
+                        {c.target_player_id === me ? <Text as="span" weight="bold" color="indigo"> (you)</Text> : null}
+                      </Text>
                     ))}
-                  </ul>
-                  {iAmHost ? (
-                    <div className="flex items-center gap-4">
-                      <label className="text-sm font-bold text-gray-700">
-                        Countdown (s)
-                        <input type="number" min={5} max={300} value={hostCountdown}
-                          onChange={(e) => setHostCountdown(Number(e.target.value))}
-                          className="ml-2 w-20 px-2 py-1 border rounded-md" />
-                      </label>
-                      <button onClick={() => socketRef.current?.emit('start_game', { countdown: hostCountdown })}
-                        className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-md">
-                        Start Game
-                      </button>
-                      {snapshot.players.length < 2 && <span className="text-xs text-gray-500">need 2+ players</span>}
-                    </div>
-                  ) : (
-                    <p className="text-gray-500">Waiting for the host to start…</p>
-                  )}
+                    </Callout.Text>
+                  </Callout.Root>
                 </div>
               )}
 
-              {snapshot.state === 'playing' && !round && (
-                <p className="text-center text-gray-500">
-                  {waitingForPlayers ? 'No player is connected to pick the next letter — waiting…' : 'Waiting for the next round…'}
-                </p>
-              )}
-
-              {round?.status === 'picking' && (
-                <div className="text-center">
-                  <h2 className="text-xl font-bold text-gray-800 mb-2">
-                    {round.picker_id === me ? 'You are picking the letter!' : `${round.picker_name} is picking a letter…`}
-                  </h2>
-                  {round.picker_id === me && (
-                    <div className="flex justify-center gap-4">
-                      <input type="text" maxLength={1} value={pickLetter}
-                        onChange={(e) => setPickLetter(e.target.value.toUpperCase().slice(0, 1))}
-                        className="w-16 px-3 py-2 text-2xl text-center border rounded-md focus:ring-2 focus:ring-indigo-500" />
-                      <button onClick={() => { socketRef.current?.emit('pick_letter', { letter: pickLetter }); setPickLetter(''); }}
-                        className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-md">
-                        Pick
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {round?.status === 'submitting' && round.letter && (
-                <div>
-                  <div className="flex justify-between items-center mb-4">
-                    <h2 className="text-2xl font-bold text-gray-800">
-                      Letter: <span className="bg-yellow-200 px-3 py-1 rounded-md">{round.letter.toUpperCase()}</span>
-                    </h2>
-                    {secondsLeft !== null && (
-                      <span className={`text-lg font-bold ${secondsLeft <= 5 ? 'text-red-600' : 'text-indigo-700'}`}>
-                        {secondsLeft}s
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3 mb-4">
-                    {CATEGORIES.map(({ key, label }) => (
-                      <div key={key} className="bg-gray-50 rounded-md p-3">
-                        <div className="text-sm font-bold text-gray-700 mb-1">{label}</div>
-                        {myReceipts[key] !== undefined ? (
-                          <div className="text-green-700 font-bold">filed: {myReceipts[key]} ✓</div>
-                        ) : (
-                          <div className="flex gap-2">
-                            <input type="text" value={cells[key] ?? ''}
-                              onChange={(e) => setCells((prev) => ({ ...prev, [key]: e.target.value }))}
-                              placeholder={`A ${round.letter?.toUpperCase()}… ${label.toLowerCase()}`}
-                              className="flex-grow min-w-0 px-3 py-1 border rounded-md focus:ring-2 focus:ring-indigo-500" />
-                            <button
-                              onClick={() => socketRef.current?.emit('submit_answer', { category: key, text: cells[key] ?? '' })}
-                              className="bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold py-1 px-3 rounded-md">
-                              File
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                  <p className="text-xs text-gray-500 mb-4">
-                    Words are hidden from everyone until scoring. The countdown starts with the first filed cell;
-                    unfilled cells simply stay blank.
-                  </p>
-
-                  <h3 className="text-lg font-bold text-gray-800 mb-2">Progress (words hidden)</h3>
-                  <table className="w-full text-sm mb-4">
-                    <thead>
-                      <tr className="bg-indigo-50">
-                        <th className="p-2 text-left">Player</th>
-                        {CATEGORIES.map(({ key, label }) => <th key={key} className="p-2 text-center">{label}</th>)}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(snapshot.players ?? []).map((p) => (
-                        <tr key={p.id} className="border-b">
-                          <td className="p-2 font-medium">{p.name}</td>
-                          {CATEGORIES.map(({ key }) => (
-                            <td key={key} className="p-2 text-center">
-                              {filled.has(`${p.id}:${key}`)
-                                ? <span className="text-green-700 font-bold">✓</span>
-                                : <span className="text-gray-300">·</span>}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-
-                  {iAmHost && round.countdown_end_at === null && (
-                    <div className="flex items-center gap-3 mb-2 text-sm">
-                      <label className="font-bold text-gray-700">
-                        Countdown (s)
-                        <input type="number" min={5} max={300} defaultValue={round.countdown_seconds}
-                          onChange={(e) => setHostCountdown(Number(e.target.value))}
-                          className="ml-2 w-20 px-2 py-1 border rounded-md" />
-                      </label>
-                      <button onClick={() => socketRef.current?.emit('set_countdown', { seconds: hostCountdown })}
-                        className="bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold py-1 px-3 rounded-md text-xs">
-                        Apply
-                      </button>
-                      <button onClick={() => socketRef.current?.emit('end_game')}
-                        className="bg-red-600 hover:bg-red-700 text-white font-bold py-1 px-3 rounded-md text-xs">
-                        End Game
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {round?.status === 'grading' && (
-                <div>
-                  <div className="flex justify-between items-center mb-2">
-                    <h2 className="text-2xl font-bold text-gray-800">
-                      Grading — letter {round.letter?.toUpperCase()}
-                    </h2>
-                    {gradeProgress && (
-                      <span className="text-sm font-bold text-indigo-700">
-                        rows graded {gradeProgress.graded}/{gradeProgress.total}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-sm text-gray-500 mb-4">
-                    Words stay hidden. Markers see their assigned rows privately; the host can force-end grading —
-                    ungraded cells fall back to the validator. Disputes are open now (one per player per round).
-                  </p>
-
-                  {callouts.length > 0 && (
-                    <div className="bg-indigo-50 rounded p-3 mb-4 text-sm">
-                      <h3 className="font-bold mb-1">Grading assignments</h3>
-                      {callouts.map((c) => (
-                        <p key={`${c.target_player_id}:${c.grader_id}`}>
-                          {c.grader_name ?? 'validator'} grades {c.target_name}&apos;s row
-                          {c.target_player_id === me && <span className="ml-2 text-xs text-indigo-700 font-bold">(you)</span>}
-                        </p>
-                      ))}
-                    </div>
-                  )}
-
-                  <h3 className="text-lg font-bold text-gray-800 mb-2">Dispute board (blind)</h3>
-                  <ul className="space-y-2 mb-4">
-                    {round.submissions.map((s) => {
-                      const isDisputed = round.disputes.some((d) => d.answer_id === s.answer_id);
-                      const rev = revealed[s.answer_id];
-                      const canDispute = s.player_id !== me && !isDisputed && !iDisputedThisRound;
-                      return (
-                        <li key={s.answer_id} className="flex justify-between items-center bg-gray-50 rounded p-2">
-                          <span>
-                            <span className="font-medium">{s.name}</span>
-                            <span className="text-xs text-gray-500"> — {s.category}</span>
-                            {isDisputed && rev && (
-                              <span className="ml-2 text-sm">
-                                revealed: <span className="font-bold">{rev.text}</span>
-                                <span className="text-xs text-orange-700"> (disputed by {rev.disputer_name})</span>
-                              </span>
+              {/* the ledger: one row per player per letter */}
+              {ledger.length > 0 ? (
+                <div style={{ overflowX: 'auto', marginBottom: '16px' }}>
+                  <Table.Root variant="surface" size="1">
+                    <Table.Header>
+                      <Table.Row>
+                        <Table.ColumnHeaderCell>Letter</Table.ColumnHeaderCell>
+                        <Table.ColumnHeaderCell>Player</Table.ColumnHeaderCell>
+                        {CATEGORIES.map(({ key, label }) => (
+                          <Table.ColumnHeaderCell key={key}>{label}</Table.ColumnHeaderCell>
+                        ))}
+                        <Table.ColumnHeaderCell style={{ textAlign: 'right' }}>Round pts</Table.ColumnHeaderCell>
+                      </Table.Row>
+                    </Table.Header>
+                    <Table.Body>
+                      {ledger.map((g) =>
+                        g.rows.map((row, i) => (
+                          <Table.Row key={`${g.letter}:${row.player.id}`} className={g.live ? 'ledger-live' : undefined}>
+                            {i === 0 && (
+                              <Table.RowHeaderCell rowSpan={g.rows.length} className={g.live ? 'live-letter' : undefined} style={{ verticalAlign: 'top' }}>
+                                <span className="ledger-letter">{g.letter}</span>
+                                {g.live && <span className="live-tag">live</span>}
+                              </Table.RowHeaderCell>
                             )}
-                            {isDisputed && !rev && <span className="ml-2 text-xs text-orange-600 font-bold">disputed</span>}
-                          </span>
-                          {canDispute && (
-                            <button onClick={() => socketRef.current?.emit('dispute_answer', { answer_id: s.answer_id })}
-                              className="bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold py-1 px-3 rounded-md">
-                              Dispute
-                            </button>
-                          )}
-                          {s.player_id === me && <span className="text-xs text-gray-400">your cell</span>}
-                          {!canDispute && s.player_id !== me && !isDisputed && iDisputedThisRound && (
-                            <span className="text-xs text-gray-400">you used your dispute</span>
-                          )}
-                        </li>
-                      );
-                    })}
-                    {round.submissions.length === 0 && <li className="text-gray-400">Nothing was filed this round.</li>}
-                  </ul>
-
-                  {gradingTask && gradingTask.length > 0 ? (
-                    <div>
-                      <h3 className="text-lg font-bold text-gray-800 mb-2">Your grading rows (private)</h3>
-                      {gradingTask.map((row) => {
-                        const done = submittedRows.includes(row.player_id);
-                        const allDecided = row.answers.every((a) => myGrades[a.answer_id] !== undefined);
-                        return (
-                          <div key={row.player_id} className="bg-gray-50 rounded p-3 mb-3">
-                            <div className="font-bold mb-2">
-                              {row.player_name}&apos;s row
-                              {done && <span className="ml-2 text-xs text-green-700 font-bold">grades sent ✓</span>}
-                            </div>
-                            <ul className="space-y-2 mb-2">
-                              {row.answers.map((a) => (
-                                <li key={a.answer_id} className="flex justify-between items-center bg-white rounded p-2">
-                                  <div>
-                                    <span className="text-xs text-gray-500 uppercase">{a.category}</span>{' '}
-                                    <span className="font-medium">{a.text}</span>
-                                    <span className={`ml-2 text-xs font-bold ${a.suggestion ? 'text-green-700' : 'text-red-700'}`}>
-                                      validator: {a.suggestion ? 'valid ✓' : 'invalid ✗'} (suggestion — you decide)
-                                    </span>
-                                  </div>
-                                  {done ? (
-                                    <span className={`text-xs font-bold ${myGrades[a.answer_id] ? 'text-green-700' : 'text-red-700'}`}>
-                                      {myGrades[a.answer_id] ? 'valid' : 'invalid'}
-                                    </span>
-                                  ) : (
-                                    <div className="flex gap-2">
-                                      <button onClick={() => setMyGrades((g) => ({ ...g, [a.answer_id]: true }))}
-                                        className={`text-xs font-bold py-1 px-3 rounded-md ${myGrades[a.answer_id] === true ? 'bg-green-600 text-white' : 'bg-gray-200 text-gray-800'}`}>
-                                        Valid
-                                      </button>
-                                      <button onClick={() => setMyGrades((g) => ({ ...g, [a.answer_id]: false }))}
-                                        className={`text-xs font-bold py-1 px-3 rounded-md ${myGrades[a.answer_id] === false ? 'bg-red-600 text-white' : 'bg-gray-200 text-gray-800'}`}>
-                                        Invalid
-                                      </button>
-                                    </div>
+                            <Table.Cell>
+                              <Flex gap="1" align="center">
+                                <Text weight="medium">{row.player.name}</Text>
+                                {row.player.id === me && <Text size="1" weight="bold" color="indigo">(you)</Text>}
+                                {row.player.is_host && <Badge color="indigo" variant="solid" size="1">host</Badge>}
+                              </Flex>
+                            </Table.Cell>
+                            {CATEGORIES.map(({ key }) => (
+                              <Table.Cell key={key}>{renderCell(row.cells[key])}</Table.Cell>
+                            ))}
+                            <Table.Cell style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              {row.roundPts === null ? (
+                                <Text size="1" color="gray" style={{ fontStyle: 'italic' }}>pending</Text>
+                              ) : (
+                                <Flex gap="1" justify="end" align="center">
+                                  <Text weight="bold">{row.roundPts}</Text>
+                                  {row.delta !== undefined && (
+                                    <Text size="1" weight="bold" color={row.delta > 0 ? 'green' : 'tomato'}>
+                                      {row.delta > 0 ? '+' : ''}{row.delta}
+                                    </Text>
                                   )}
-                                </li>
-                              ))}
-                            </ul>
-                            {!done && (
-                              <button
-                                disabled={!allDecided}
-                                onClick={() => {
-                                  const grades: Record<string, boolean> = {};
-                                  for (const a of row.answers) grades[a.answer_id] = myGrades[a.answer_id] ?? false;
-                                  socketRef.current?.emit('grade_row', { grades });
-                                  setSubmittedRows((prev) => [...prev, row.player_id]);
-                                }}
-                                className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white text-sm font-bold py-1 px-4 rounded-md">
-                                {allDecided ? 'Send row grades' : 'Decide every cell first'}
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <p className="text-gray-500 mb-4">You have no row to grade this round — disputes welcome.</p>
+                                </Flex>
+                              )}
+                            </Table.Cell>
+                          </Table.Row>
+                        ))
+                      )}
+                    </Table.Body>
+                  </Table.Root>
+                </div>
+              ) : (
+                <Text size="2" color="gray" style={{ display: 'block', marginBottom: '16px' }}>The ledger fills in as letters are played.</Text>
+              )}
+              {snapshot.state === 'ended' ? (
+                <div style={{ textAlign: 'center', paddingTop: '8px' }}>
+                  <Heading size="7" style={{ marginBottom: '12px' }}>Game over</Heading>
+                  <div className="winner-banner" style={{ marginBottom: '16px' }}>
+                    <StarFilledIcon width="30" height="30" color="var(--amber-11)" />
+                    <Heading size="5" style={{ marginTop: '8px' }}>{winnerName ?? 'Nobody'} wins!</Heading>
+                  </div>
+                  {iAmHost && (
+                    <Button color="indigo" size="3" onClick={() => socketRef.current?.emit('restart_session')}>
+                      Restart (rematch)
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {round?.status === 'picking' && round.picker_id === me && (
+                    <Flex justify="center" gap="3" align="center" style={{ padding: '8px 0' }}>
+                      <TextField.Root
+                        size="3"
+                        autoFocus
+                        maxLength={1}
+                        value={pickLetter}
+                        placeholder="A"
+                        onChange={(e) => setPickLetter(e.target.value.toUpperCase().slice(0, 1))}
+                        style={{ width: '5rem', textAlign: 'center', fontSize: '1.4rem', fontWeight: 800 }}
+                      />
+                      <Button color="indigo" size="3" onClick={() => { socketRef.current?.emit('pick_letter', { letter: pickLetter }); setPickLetter(''); }}>
+                        Pick
+                      </Button>
+                    </Flex>
                   )}
 
-                  <div className="flex gap-3">
-                    {iAmHost && (
-                      <>
-                        <button onClick={() => socketRef.current?.emit('force_end_grading')}
-                          className="bg-orange-600 hover:bg-orange-700 text-white font-bold py-2 px-4 rounded-md text-sm">
-                          Force-end grading (ungraded → validator)
-                        </button>
-                        <button onClick={() => socketRef.current?.emit('end_game')}
-                          className="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-md text-sm">
-                          End Game
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              )}
+                  {snapshot.state === 'playing' && !round && (
+                    <Flex justify="center" style={{ padding: '16px 0' }}>
+                      <Text size="2" color="gray">
+                        {waitingForPlayers ? 'No player is connected to pick the next letter — waiting…' : 'Waiting for the next round…'}
+                      </Text>
+                    </Flex>
+                  )}
 
-              {round?.status === 'scored' && lastScored && (
-                <div>
-                  <h2 className="text-2xl font-bold text-gray-800 mb-2">
-                    Round &ldquo;{round.letter?.toUpperCase()}&rdquo; scored
-                  </h2>
-                  <table className="w-full text-sm mb-4">
-                    <thead>
-                      <tr className="bg-indigo-50">
-                        <th className="p-2 text-left">Player</th>
-                        {CATEGORIES.map(({ key, label }) => <th key={key} className="p-2 text-center">{label}</th>)}
-                        <th className="p-2 text-right">Round total</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {ledger.map(({ player, perCat, total }) => (
-                        <tr key={player.id} className="border-b">
-                          <td className="p-2 font-medium">
-                            {player.name}
-                            {player.is_host && <span className="ml-1 text-xs bg-indigo-600 text-white px-1.5 py-0.5 rounded">host</span>}
-                          </td>
-                          {CATEGORIES.map(({ key }) => {
-                            const cell = perCat[key];
+                  {round?.status === 'submitting' && round.letter && (
+                    <div>
+                      <Grid columns={{ initial: '1', sm: '2' }} gap="3" style={{ marginBottom: '12px' }}>
+                        {CATEGORIES.map(({ key, label }) => (
+                          <Card key={key} size="2">
+                            <Text size="1" weight="bold" color="gray" style={{ display: 'block', marginBottom: '6px' }}>
+                              {label.toUpperCase()}
+                            </Text>
+                            {myReceipts[key] !== undefined ? (
+                              <Flex gap="1" align="center">
+                                <Badge color="grass" variant="soft" size="1"><CheckIcon /> filed</Badge>
+                                <Text size="2" weight="medium">{myReceipts[key]}</Text>
+                              </Flex>
+                            ) : (
+                              <Flex gap="2">
+                                <TextField.Root
+                                  size="2"
+                                  placeholder={`A ${round.letter?.toUpperCase()}… ${label.toLowerCase()}`}
+                                  value={cells[key] ?? ''}
+                                  onChange={(e) => setCells((prev) => ({ ...prev, [key]: e.target.value }))}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') socketRef.current?.emit('submit_answer', { category: key, text: cells[key] ?? '' });
+                                  }}
+                                />
+                                <Button size="2" color="indigo"
+                                  onClick={() => socketRef.current?.emit('submit_answer', { category: key, text: cells[key] ?? '' })}>
+                                  File
+                                </Button>
+                              </Flex>
+                            )}
+                          </Card>
+                        ))}
+                      </Grid>
+                      <Text size="1" color="gray" style={{ display: 'block', marginBottom: '12px' }}>
+                        Words are hidden from everyone until scoring. The countdown starts with the first filed cell;
+                        unfilled cells simply stay blank.
+                      </Text>
+                      {iAmHost && round.countdown_end_at === null && (
+                        <Flex gap="3" align="center" wrap="wrap">
+                          <TextField.Root size="2" type="number" min={5} max={300} defaultValue={round.countdown_seconds}
+                            onChange={(e) => setHostCountdown(Number(e.target.value))}
+                            style={{ width: '9.5rem' }}>
+                            <TextField.Slot side="left">Countdown (s)</TextField.Slot>
+                          </TextField.Root>
+                          <Button size="2" color="gray" variant="soft" onClick={() => socketRef.current?.emit('set_countdown', { seconds: hostCountdown })}>
+                            Apply
+                          </Button>
+                          <Button size="2" color="tomato" variant="soft" onClick={() => socketRef.current?.emit('end_game')}>
+                            End Game
+                          </Button>
+                        </Flex>
+                      )}
+                    </div>
+                  )}
+
+                  {round?.status === 'grading' && (
+                    <div>
+                      {gradingTask && gradingTask.length > 0 ? (
+                        <div>
+                          <Heading size="4" style={{ marginBottom: '8px' }}>
+                            Your grading rows <Text size="2" color="gray" weight="regular">(private)</Text>
+                          </Heading>
+                          {gradingTask.map((row) => {
+                            const done = submittedRows.includes(row.player_id);
+                            const allDecided = row.answers.every((a) => myGrades[a.answer_id] !== undefined);
                             return (
-                              <td key={key} className="p-2 text-center">
-                                {cell ? (
-                                  <span className={cell.points > 0 ? 'text-green-700 font-bold' : 'text-red-700 font-bold'}>
-                                    {cell.points} {cell.valid ? '✓' : '✗'}
-                                  </span>
-                                ) : (
-                                  <span className="text-gray-300">—</span>
+                              <Card key={row.player_id} size="2" style={{ marginBottom: '12px' }}>
+                                <Flex justify="between" align="center" style={{ marginBottom: '8px' }}>
+                                  <Text weight="bold">{row.player_name}&apos;s row</Text>
+                                  {done && <Badge color="grass" variant="soft" size="1"><CheckIcon /> grades sent</Badge>}
+                                </Flex>
+                                <Flex direction="column" gap="2" style={{ marginBottom: '8px' }}>
+                                  {row.answers.map((a) => (
+                                    <Flex key={a.answer_id} justify="between" align="center" gap="2" className="grade-row">
+                                      <Flex gap="1" align="center" wrap="wrap" style={{ minWidth: 0 }}>
+                                        <Text size="1" color="gray" style={{ textTransform: 'uppercase' }}>{a.category}</Text>
+                                        <Text size="2" weight="medium">{a.text}</Text>
+                                        <Badge size="1" variant="soft" color={a.suggestion ? 'grass' : 'tomato'}>
+                                          validator: {a.suggestion ? 'valid ✓' : 'invalid ✗'}
+                                        </Badge>
+                                      </Flex>
+                                      {done ? (
+                                        <Badge size="1" variant="soft" color={myGrades[a.answer_id] ? 'grass' : 'tomato'}>
+                                          {myGrades[a.answer_id] ? 'valid' : 'invalid'}
+                                        </Badge>
+                                      ) : (
+                                        <Flex gap="1">
+                                          <Button size="1" color={myGrades[a.answer_id] === true ? 'grass' : 'gray'} variant={myGrades[a.answer_id] === true ? 'solid' : 'soft'}
+                                            onClick={() => setMyGrades((g) => ({ ...g, [a.answer_id]: true }))}>
+                                            Valid
+                                          </Button>
+                                          <Button size="1" color={myGrades[a.answer_id] === false ? 'tomato' : 'gray'} variant={myGrades[a.answer_id] === false ? 'solid' : 'soft'}
+                                            onClick={() => setMyGrades((g) => ({ ...g, [a.answer_id]: false }))}>
+                                            Invalid
+                                          </Button>
+                                        </Flex>
+                                      )}
+                                    </Flex>
+                                  ))}
+                                </Flex>
+                                {!done && (
+                                  <Button size="2" color="indigo" disabled={!allDecided}
+                                    onClick={() => {
+                                      const grades: Record<string, boolean> = {};
+                                      for (const a of row.answers) grades[a.answer_id] = myGrades[a.answer_id] ?? false;
+                                      socketRef.current?.emit('grade_row', { grades });
+                                      setSubmittedRows((prev) => [...prev, row.player_id]);
+                                    }}>
+                                    {allDecided ? 'Send row grades' : 'Decide every cell first'}
+                                  </Button>
                                 )}
-                              </td>
+                              </Card>
                             );
                           })}
-                          <td className="p-2 text-right font-bold">{total}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-
-                  <h3 className="text-lg font-bold text-gray-800 mb-2">Revealed answers</h3>
-                  <ul className="space-y-1 mb-4 text-sm">
-                    {lastScored.results.map((r) => (
-                      <li key={r.answer_id} className="flex justify-between bg-gray-50 rounded p-2">
-                        <span>
-                          <span className="font-medium">{snapshot.players.find((p) => p.id === r.player_id)?.name ?? '?'}</span>
-                          <span className="text-xs text-gray-500"> — {r.category}</span>: {r.text || '—'}
-                        </span>
-                        <span className={`font-bold ${r.valid ? 'text-green-700' : 'text-red-700'}`}>
-                          {r.valid ? '✓' : '✗'} {r.points} pts
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-
-                  {lastScored.transfers.length > 0 && (
-                    <div className="bg-orange-50 rounded p-3 mb-4 text-sm">
-                      <h3 className="font-bold mb-1">Dispute outcomes (loser pays 3)</h3>
-                      {lastScored.transfers.map((t, i) => (
-                        <p key={i}>
-                          Dispute {t.upheld ? 'upheld' : 'rejected'}: {snapshot.players.find((p) => p.id === t.loser_id)?.name ?? '?'} pays {t.points} to {snapshot.players.find((p) => p.id === t.winner_id)?.name ?? '?'}
-                        </p>
-                      ))}
+                        </div>
+                      ) : (
+                        <Text size="2" color="gray" style={{ display: 'block', marginBottom: '16px' }}>
+                          You have no row to grade this round — disputes welcome (buttons sit on the ledger rows above).
+                        </Text>
+                      )}
+                      {iAmHost && (
+                        <Flex gap="2" style={{ marginTop: '12px' }} wrap="wrap">
+                          <Button size="2" color="orange" variant="soft" onClick={() => socketRef.current?.emit('force_end_grading')}>
+                            Force-end grading (ungraded → validator)
+                          </Button>
+                          <Button size="2" color="tomato" variant="soft" onClick={() => socketRef.current?.emit('end_game')}>
+                            End Game
+                          </Button>
+                        </Flex>
+                      )}
                     </div>
                   )}
 
-                  <h3 className="text-lg font-bold mb-2">Totals</h3>
-                  <ul className="space-y-1 mb-4">
-                    {snapshot.players.map((p) => (
-                      <li key={p.id} className="flex justify-between">
-                        <span>{p.name}{p.is_host && ' (host)'}</span>
-                        <span className="font-bold">{snapshot.totals[p.id] ?? 0}</span>
-                      </li>
-                    ))}
-                  </ul>
-                  {iAmHost && (
-                    <button onClick={() => socketRef.current?.emit('end_game')}
-                      className="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-6 rounded-md mr-3">
-                      End Game
-                    </button>
+                  {round?.status === 'scored' && (
+                    <Flex justify="between" align="center" gap="3" wrap="wrap">
+                      <Text size="2" color="gray">
+                        Round &ldquo;{round.letter?.toUpperCase()}&rdquo; scored — next round starts automatically…
+                      </Text>
+                      {iAmHost && (
+                        <Button size="1" color="tomato" variant="soft" onClick={() => socketRef.current?.emit('end_game')}>
+                          End Game
+                        </Button>
+                      )}
+                    </Flex>
                   )}
-                  <p className="text-gray-500 text-sm mt-2">Next round starts automatically…</p>
-                </div>
+                </>
               )}
-
-              {snapshot.state === 'ended' && (
-                <div className="text-center">
-                  <h2 className="text-2xl font-bold text-gray-800 mb-2">Game over</h2>
-                  <div className="bg-gradient-to-r from-yellow-100 to-orange-100 rounded-lg p-6 mb-6">
-                    <p className="text-xl font-bold">🏆 {winnerName ?? 'Nobody'} wins!</p>
-                  </div>
-                  <ul className="space-y-1 mb-6 text-left">
-                    {snapshot.players.map((p) => (
-                      <li key={p.id} className="flex justify-between bg-white rounded p-2 shadow-sm">
-                        <span className="font-bold">{p.name}</span>
-                        <span className="bg-indigo-600 text-white px-4 py-1 rounded font-bold">{snapshot.totals[p.id] ?? 0} pts</span>
-                      </li>
-                    ))}
-                  </ul>
-                  {iAmHost && (
-                    <button onClick={() => socketRef.current?.emit('restart_session')}
-                      className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-md">
-                      Restart (rematch)
-                    </button>
-                  )}
-                </div>
-              )}
-            </>
+            </div>
           )}
-        </div>
-      </main>
+        </Card>
+      </Container>
     </div>
   );
 }

@@ -1,0 +1,100 @@
+/* Design bits Radix Themes doesn't ship: page gradient, lobby rows, A–Z
+   strip tiles, sticky top bar, ledger live-row tint, grading rows, winner
+   banner. All colors go through Radix scale variables so light/dark stays
+   consistent with the Theme. */
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+.app-shell {
+  min-height: 100vh;
+  background: linear-gradient(180deg, #eef2ff 0%, #e0e7ff 100%);
+}
+
+.lobby-row {
+  background: var(--indigo-a2);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+/* A–Z progress strip tiles */
+.tile {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--gray-a5);
+  background: var(--gray-a2);
+  color: var(--gray-a11);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  user-select: none;
+}
+.tile-done {
+  border-color: var(--green-a6);
+  background: var(--green-a2);
+  color: var(--green-a11);
+}
+.tile-live {
+  border-color: var(--amber-a8);
+  background: var(--amber-a3);
+  color: var(--amber-a11);
+  box-shadow: 0 0 0 2px var(--amber-a4);
+}
+
+/* Sticky phase bar on the play board */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--gray-a5);
+  padding: 10px 0 12px;
+  margin-bottom: 14px;
+}
+
+/* Ledger: live round rows get an amber tint + amber letter rail */
+.ledger-live td,
+.ledger-live th {
+  background: var(--amber-a2) !important;
+}
+.live-letter {
+  border-left: 4px solid var(--amber-a8) !important;
+}
+.ledger-letter {
+  font-size: 18px;
+  font-weight: 900;
+  display: block;
+  line-height: 1.1;
+}
+.live-tag {
+  display: block;
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--amber-a11);
+}
+
+/* Private grading row */
+.grade-row {
+  background: var(--gray-a2);
+  border: 1px solid var(--gray-a5);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+/* Winner banner */
+.winner-banner {
+  background: linear-gradient(90deg, #fef3c7, #ffedd5);
+  border: 1px solid #fcd34d;
+  border-radius: 12px;
+  padding: 24px 32px;
+  text-align: center;
+}
