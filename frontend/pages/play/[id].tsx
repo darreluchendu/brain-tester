@@ -1,16 +1,28 @@
-// pages/play/[id].tsx — the live game room, driven entirely by Socket.IO
-// events (issue #11). Joining happens automatically via join_session; every
-// screen state is derived from the server's session_state snapshot plus the
-// event feed, so a refresh/reconnect resumes without client-side game logic.
-import { useEffect, useRef, useState } from 'react';
+// pages/play/[id].tsx — the live game room, rules v2, driven entirely by
+// Socket.IO events. Four cells per round (Name/Animal/Place/Thing), words
+// hidden while submitting and grading, one marker per player ROW with a
+// private grading task, blind disputes during grading (the dispute act
+// reveals the word), host force-end. Every screen state is derived from the
+// server's session_state snapshot plus the event feed, so a refresh or
+// reconnect resumes without client-side game logic.
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Head from 'next/head';
 import { useRouter } from 'next/router';
 import { io, type Socket } from 'socket.io-client';
 
 const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:8000';
 
+type Category = 'name' | 'animal' | 'place' | 'thing';
+const CATEGORIES: { key: Category; label: string }[] = [
+  { key: 'name', label: 'Name' },
+  { key: 'animal', label: 'Animal' },
+  { key: 'place', label: 'Place' },
+  { key: 'thing', label: 'Thing' },
+];
+
 type PlayerInfo = { id: string; name: string; is_host: boolean; connected: boolean };
-type Submission = { answer_id: string; player_id: string; name: string; text: string };
+type Submission = { answer_id: string; player_id: string; name: string; category: Category };
+type MyAnswer = { answer_id: string; category: Category; text: string };
 type DisputeFlag = { answer_id: string; disputer_id: string };
 type RoundInfo = {
   id: string;
@@ -20,9 +32,9 @@ type RoundInfo = {
   picker_name: string | null;
   countdown_seconds: number;
   countdown_end_at: string | null;
-  grading_deadline: string | null;
   submissions: Submission[];
   disputes: DisputeFlag[];
+  my_answers?: MyAnswer[];
 };
 type Snapshot = {
   state: 'waiting' | 'playing' | 'ended';
@@ -30,9 +42,12 @@ type Snapshot = {
   totals: Record<string, number>;
   round: RoundInfo | null;
 };
-type Assignment = { answer_id: string; player_id: string; player_name: string; text: string; grader_id: string | null; grader_name: string | null; suggestion?: boolean };
-type RoundResult = { player_id: string; text: string; valid: boolean; points: number };
-type Transfer = { answer_id: string; upheld: boolean; winner_id: string; loser_id: string; points: number };
+type GraderAnswer = { answer_id: string; category: Category; text: string; suggestion: boolean };
+type GraderRow = { player_id: string; player_name: string; grader_id: string | null; grader_name: string | null; answers: GraderAnswer[] };
+type Callout = { target_player_id: string; target_name: string; grader_id: string | null; grader_name: string | null };
+type RoundResult = { answer_id: string; player_id: string; category: Category | null; text: string; valid: boolean; points: number };
+type Transfer = { upheld: boolean; winner_id: string; loser_id: string; points: number };
+type Reveal = { category: Category; text: string; player_name: string; disputer_name: string };
 
 export default function Play() {
   const router = useRouter();
@@ -42,12 +57,17 @@ export default function Play() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [me, setMe] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [answerText, setAnswerText] = useState('');
+  const [cells, setCells] = useState<Record<string, string>>({}); // draft inputs per category
+  const [myReceipts, setMyReceipts] = useState<Record<string, string>>({}); // filed words, this player only
   const [pickLetter, setPickLetter] = useState('');
   const [hostCountdown, setHostCountdown] = useState(30);
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
-  const [myTask, setMyTask] = useState<Assignment[] | null>(null); // grading assignments sent to me
-  const [myGrades, setMyGrades] = useState<Record<string, boolean>>({}); // local echo of my verdicts
+  const [callouts, setCallouts] = useState<Callout[]>([]);
+  const [gradingTask, setGradingTask] = useState<GraderRow[] | null>(null);
+  const [myGrades, setMyGrades] = useState<Record<string, boolean>>({});
+  const [submittedRows, setSubmittedRows] = useState<string[]>([]); // row player_ids whose grades I sent
+  const [gradeProgress, setGradeProgress] = useState<{ graded: number; total: number } | null>(null);
+  const [revealed, setRevealed] = useState<Record<string, Reveal>>({}); // answer_id -> disputed word reveal
   const [lastScored, setLastScored] = useState<{ results: RoundResult[]; transfers: Transfer[] } | null>(null);
   const [winnerName, setWinnerName] = useState<string | null>(null);
   const [waitingForPlayers, setWaitingForPlayers] = useState(false);
@@ -61,6 +81,11 @@ export default function Play() {
     const patchRound = (fn: (r: RoundInfo) => RoundInfo) =>
       setSnapshot((prev) => (prev && prev.round ? { ...prev, round: fn(prev.round) } : prev));
 
+    const freshRound = (patch: Partial<RoundInfo>): RoundInfo => ({
+      id: patch.id ?? '', letter: null, status: 'picking', picker_id: null, picker_name: null,
+      countdown_seconds: 30, countdown_end_at: null, submissions: [], disputes: [], ...patch,
+    });
+
     socket.on('connect', () => {
       socket.emit('join_session', { public_id: id, username: name });
     });
@@ -68,6 +93,29 @@ export default function Play() {
     socket.on('session_state', (s: Snapshot) => {
       setSnapshot(s);
       setWaitingForPlayers(false);
+      if (s.round?.my_answers) {
+        setMyReceipts(Object.fromEntries(s.round.my_answers.map((a) => [a.category, a.text])));
+      }
+      if (!s.round || s.round.status !== 'grading') {
+        // grading_task is re-broadcast on resume, so only drop the marker
+        // panel when we know grading is NOT open (avoids racing the re-broadcast)
+        setGradingTask(null);
+        setMyGrades({});
+        setSubmittedRows([]);
+        setGradeProgress(null);
+      }
+    });
+    socket.on('round_started', (d: { round_id: string; picker_id: string; picker_name: string; countdown_seconds: number }) => {
+      setSnapshot((prev) => (prev ? { ...prev, round: freshRound({ id: d.round_id, picker_id: d.picker_id, picker_name: d.picker_name, countdown_seconds: d.countdown_seconds }) } : prev));
+      setMyReceipts({});
+      setCells({});
+      setCallouts([]);
+      setGradingTask(null);
+      setMyGrades({});
+      setSubmittedRows([]);
+      setGradeProgress(null);
+      setRevealed({});
+      setLastScored(null);
     });
     socket.on('letter_chosen', (d: { letter: string }) =>
       patchRound((r) => ({ ...r, letter: d.letter, status: 'submitting' })));
@@ -75,19 +123,34 @@ export default function Play() {
       patchRound((r) => ({ ...r, countdown_end_at: d.ends_at, status: 'submitting' })));
     socket.on('countdown_updated', (d: { countdown_seconds: number }) =>
       patchRound((r) => ({ ...r, countdown_seconds: d.countdown_seconds })));
-    socket.on('submission', (d: Submission) =>
-      patchRound((r) => (r.submissions.some((s) => s.answer_id === d.answer_id) ? r : { ...r, submissions: [...r.submissions, d] })));
-    socket.on('dispute_raised', (d: DisputeFlag) =>
-      patchRound((r) => (r.disputes.some((x) => x.answer_id === d.answer_id && x.disputer_id === d.disputer_id) ? r : { ...r, disputes: [...r.disputes, d] })));
-    socket.on('grading_started', () => patchRound((r) => ({ ...r, status: 'grading' })));
-    socket.on('grading_task', (d: { assignments: Assignment[] }) => {
-      setMyTask(d.assignments);
-      setMyGrades({});
+    socket.on('submission', (d: { round_id: string; answer_id: string; player_id: string; name: string; category: Category }) =>
+      patchRound((r) => (r.submissions.some((s) => s.answer_id === d.answer_id) ? r : {
+        ...r,
+        submissions: [...r.submissions, { answer_id: d.answer_id, player_id: d.player_id, name: d.name, category: d.category }],
+      })));
+    socket.on('submission_ok', (d: { category: Category; text: string }) => {
+      setMyReceipts((prev) => ({ ...prev, [d.category]: d.text }));
+      setCells((prev) => ({ ...prev, [d.category]: '' }));
     });
+    socket.on('grading_started', (d: { callouts: Callout[] }) => {
+      setCallouts(d.callouts);
+      patchRound((r) => ({ ...r, status: 'grading' }));
+    });
+    socket.on('grading_task', (d: { rows: GraderRow[] }) => {
+      setGradingTask(d.rows);
+      setMyGrades({});
+      setSubmittedRows([]);
+    });
+    socket.on('dispute_raised', (d: { answer_id: string; category: Category; text: string; disputer_id: string; disputer_name: string; player_name: string }) => {
+      patchRound((r) => (r.disputes.some((x) => x.answer_id === d.answer_id) ? r : { ...r, disputes: [...r.disputes, { answer_id: d.answer_id, disputer_id: d.disputer_id }] }));
+      setRevealed((prev) => ({ ...prev, [d.answer_id]: { category: d.category, text: d.text, player_name: d.player_name, disputer_name: d.disputer_name } }));
+    });
+    socket.on('grade_progress', (d: { graded: number; total: number }) => setGradeProgress(d));
     socket.on('round_scored', (d: { results: RoundResult[]; transfers: Transfer[]; totals: Record<string, number> }) => {
       setLastScored({ results: d.results, transfers: d.transfers });
       setSnapshot((prev) => (prev ? { ...prev, totals: d.totals, round: prev.round ? { ...prev.round, status: 'scored' } : prev.round } : prev));
-      setMyTask(null);
+      setGradingTask(null);
+      setGradeProgress(null);
     });
     socket.on('game_ended', (d: { winner_name: string | null }) => {
       setWinnerName(d.winner_name);
@@ -123,8 +186,26 @@ export default function Play() {
 
   const iAmHost = !!snapshot?.players?.find((p) => p.id === me)?.is_host;
   const round = snapshot?.round ?? null;
-  const iSubmitted = !!round?.submissions?.some((s) => s.player_id === me);
-  const nameOfSelf = (pid: string): string => snapshot?.players?.find((p) => p.id === pid)?.name ?? '?';
+  const filled = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of round?.submissions ?? []) set.add(`${s.player_id}:${s.category}`);
+    return set;
+  }, [round?.submissions]);
+  const iDisputedThisRound = !!round?.disputes?.some((d) => d.disputer_id === me);
+
+  const ledger = useMemo(() => {
+    if (!lastScored || !snapshot) return [];
+    return snapshot.players.map((p) => {
+      const mine = lastScored.results.filter((r) => r.player_id === p.id);
+      const perCat: Record<string, { points: number; valid: boolean }> = {};
+      for (const r of mine) {
+        const key = r.category ?? '?';
+        perCat[key] = { points: (perCat[key]?.points ?? 0) + r.points, valid: (perCat[key]?.valid ?? false) || r.valid };
+      }
+      const total = mine.reduce((sum, r) => sum + r.points, 0);
+      return { player: p, perCat, total };
+    });
+  }, [lastScored, snapshot]);
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-blue-50 to-indigo-100">
@@ -199,11 +280,11 @@ export default function Play() {
                 </div>
               )}
 
-              {round?.status === 'submitting' && (
+              {round?.status === 'submitting' && round.letter && (
                 <div>
                   <div className="flex justify-between items-center mb-4">
                     <h2 className="text-2xl font-bold text-gray-800">
-                      Letter: <span className="bg-yellow-200 px-3 py-1 rounded-md">{round.letter}</span>
+                      Letter: <span className="bg-yellow-200 px-3 py-1 rounded-md">{round.letter.toUpperCase()}</span>
                     </h2>
                     {secondsLeft !== null && (
                       <span className={`text-lg font-bold ${secondsLeft <= 5 ? 'text-red-600' : 'text-indigo-700'}`}>
@@ -211,19 +292,58 @@ export default function Play() {
                       </span>
                     )}
                   </div>
-                  {!iSubmitted && round.countdown_end_at === null && (
-                    <div className="flex gap-4 mb-4">
-                      <input type="text" value={answerText}
-                        onChange={(e) => setAnswerText(e.target.value)}
-                        placeholder={`A ${round.letter}… word, animal, object or place`}
-                        className="flex-grow px-4 py-2 border rounded-md focus:ring-2 focus:ring-indigo-500" />
-                      <button onClick={() => { socketRef.current?.emit('submit_answer', { text: answerText }); setAnswerText(''); }}
-                        className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-6 rounded-md">
-                        Submit
-                      </button>
-                    </div>
-                  )}
-                  {iSubmitted && <p className="text-green-700 font-bold mb-2">Answer submitted ✓ — disputes welcome until the round ends.</p>}
+
+                  <div className="grid grid-cols-2 gap-3 mb-4">
+                    {CATEGORIES.map(({ key, label }) => (
+                      <div key={key} className="bg-gray-50 rounded-md p-3">
+                        <div className="text-sm font-bold text-gray-700 mb-1">{label}</div>
+                        {myReceipts[key] !== undefined ? (
+                          <div className="text-green-700 font-bold">filed: {myReceipts[key]} ✓</div>
+                        ) : (
+                          <div className="flex gap-2">
+                            <input type="text" value={cells[key] ?? ''}
+                              onChange={(e) => setCells((prev) => ({ ...prev, [key]: e.target.value }))}
+                              placeholder={`A ${round.letter?.toUpperCase()}… ${label.toLowerCase()}`}
+                              className="flex-grow min-w-0 px-3 py-1 border rounded-md focus:ring-2 focus:ring-indigo-500" />
+                            <button
+                              onClick={() => socketRef.current?.emit('submit_answer', { category: key, text: cells[key] ?? '' })}
+                              className="bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold py-1 px-3 rounded-md">
+                              File
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-xs text-gray-500 mb-4">
+                    Words are hidden from everyone until scoring. The countdown starts with the first filed cell;
+                    unfilled cells simply stay blank.
+                  </p>
+
+                  <h3 className="text-lg font-bold text-gray-800 mb-2">Progress (words hidden)</h3>
+                  <table className="w-full text-sm mb-4">
+                    <thead>
+                      <tr className="bg-indigo-50">
+                        <th className="p-2 text-left">Player</th>
+                        {CATEGORIES.map(({ key, label }) => <th key={key} className="p-2 text-center">{label}</th>)}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(snapshot.players ?? []).map((p) => (
+                        <tr key={p.id} className="border-b">
+                          <td className="p-2 font-medium">{p.name}</td>
+                          {CATEGORIES.map(({ key }) => (
+                            <td key={key} className="p-2 text-center">
+                              {filled.has(`${p.id}:${key}`)
+                                ? <span className="text-green-700 font-bold">✓</span>
+                                : <span className="text-gray-300">·</span>}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
                   {iAmHost && round.countdown_end_at === null && (
                     <div className="flex items-center gap-3 mb-2 text-sm">
                       <label className="font-bold text-gray-700">
@@ -242,98 +362,218 @@ export default function Play() {
                       </button>
                     </div>
                   )}
-                  <h3 className="text-lg font-bold text-gray-800 mt-2 mb-2">Submissions</h3>
-                  <ul className="space-y-2">
-                    {round.submissions.map((s) => {
-                      const disputedByMe = round.disputes.some((d) => d.answer_id === s.answer_id && d.disputer_id === me);
-                      return (
-                        <li key={s.answer_id} className="flex justify-between items-center bg-gray-50 rounded p-2">
-                          <span><span className="font-medium">{s.name}</span>: {s.text}</span>
-                          {s.player_id !== me && !disputedByMe && (
-                            <button onClick={() => socketRef.current?.emit('dispute_answer', { answer_id: s.answer_id })}
-                              className="bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold py-1 px-3 rounded-md">
-                              Dispute
-                            </button>
-                          )}
-                          {disputedByMe && <span className="text-xs text-orange-600 font-bold">you disputed</span>}
-                        </li>
-                      );
-                    })}
-                    {round.submissions.length === 0 && <li className="text-gray-400">No submissions yet — the countdown starts with the first one.</li>}
-                  </ul>
                 </div>
               )}
 
               {round?.status === 'grading' && (
                 <div>
-                  <h2 className="text-2xl font-bold text-gray-800 mb-2">
-                    Grading — letter {round.letter}
-                    {round.grading_deadline && <span className="ml-3 text-sm text-gray-500">(auto-scores at deadline; ungraded falls back to the validator)</span>}
-                  </h2>
-                  {myTask && myTask.length > 0 ? (
-                    <ul className="space-y-3">
-                      {myTask.map((a) => (
-                        <li key={a.answer_id} className="bg-gray-50 rounded p-3 flex justify-between items-center">
-                          <div>
-                            <div className="font-medium">{a.player_name}: {a.text}</div>
-                            {a.suggestion !== undefined && (
-                              <span className={`text-xs font-bold ${a.suggestion ? 'text-green-700' : 'text-red-700'}`}>
-                                validator: {a.suggestion ? 'in the word list ✓' : 'not found ✗'} (suggestion only — you decide)
+                  <div className="flex justify-between items-center mb-2">
+                    <h2 className="text-2xl font-bold text-gray-800">
+                      Grading — letter {round.letter?.toUpperCase()}
+                    </h2>
+                    {gradeProgress && (
+                      <span className="text-sm font-bold text-indigo-700">
+                        rows graded {gradeProgress.graded}/{gradeProgress.total}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-sm text-gray-500 mb-4">
+                    Words stay hidden. Markers see their assigned rows privately; the host can force-end grading —
+                    ungraded cells fall back to the validator. Disputes are open now (one per player per round).
+                  </p>
+
+                  {callouts.length > 0 && (
+                    <div className="bg-indigo-50 rounded p-3 mb-4 text-sm">
+                      <h3 className="font-bold mb-1">Grading assignments</h3>
+                      {callouts.map((c) => (
+                        <p key={`${c.target_player_id}:${c.grader_id}`}>
+                          {c.grader_name ?? 'validator'} grades {c.target_name}&apos;s row
+                          {c.target_player_id === me && <span className="ml-2 text-xs text-indigo-700 font-bold">(you)</span>}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  <h3 className="text-lg font-bold text-gray-800 mb-2">Dispute board (blind)</h3>
+                  <ul className="space-y-2 mb-4">
+                    {round.submissions.map((s) => {
+                      const isDisputed = round.disputes.some((d) => d.answer_id === s.answer_id);
+                      const rev = revealed[s.answer_id];
+                      const canDispute = s.player_id !== me && !isDisputed && !iDisputedThisRound;
+                      return (
+                        <li key={s.answer_id} className="flex justify-between items-center bg-gray-50 rounded p-2">
+                          <span>
+                            <span className="font-medium">{s.name}</span>
+                            <span className="text-xs text-gray-500"> — {s.category}</span>
+                            {isDisputed && rev && (
+                              <span className="ml-2 text-sm">
+                                revealed: <span className="font-bold">{rev.text}</span>
+                                <span className="text-xs text-orange-700"> (disputed by {rev.disputer_name})</span>
                               </span>
                             )}
-                          </div>
-                          {myGrades[a.answer_id] === undefined ? (
-                            <div className="flex gap-2">
-                              <button onClick={() => { socketRef.current?.emit('submit_grade', { answer_id: a.answer_id, valid: true }); setMyGrades({ ...myGrades, [a.answer_id]: true }); }}
-                                className="bg-green-600 hover:bg-green-700 text-white text-xs font-bold py-1 px-3 rounded-md">Valid</button>
-                              <button onClick={() => { socketRef.current?.emit('submit_grade', { answer_id: a.answer_id, valid: false }); setMyGrades({ ...myGrades, [a.answer_id]: false }); }}
-                                className="bg-red-600 hover:bg-red-700 text-white text-xs font-bold py-1 px-3 rounded-md">Invalid</button>
-                            </div>
-                          ) : (
-                            <span className={`text-xs font-bold ${myGrades[a.answer_id] ? 'text-green-700' : 'text-red-700'}`}>
-                              you marked {myGrades[a.answer_id] ? 'valid ✓' : 'invalid ✗'}
-                            </span>
+                            {isDisputed && !rev && <span className="ml-2 text-xs text-orange-600 font-bold">disputed</span>}
+                          </span>
+                          {canDispute && (
+                            <button onClick={() => socketRef.current?.emit('dispute_answer', { answer_id: s.answer_id })}
+                              className="bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold py-1 px-3 rounded-md">
+                              Dispute
+                            </button>
+                          )}
+                          {s.player_id === me && <span className="text-xs text-gray-400">your cell</span>}
+                          {!canDispute && s.player_id !== me && !isDisputed && iDisputedThisRound && (
+                            <span className="text-xs text-gray-400">you used your dispute</span>
                           )}
                         </li>
-                      ))}
-                    </ul>
+                      );
+                    })}
+                    {round.submissions.length === 0 && <li className="text-gray-400">Nothing was filed this round.</li>}
+                  </ul>
+
+                  {gradingTask && gradingTask.length > 0 ? (
+                    <div>
+                      <h3 className="text-lg font-bold text-gray-800 mb-2">Your grading rows (private)</h3>
+                      {gradingTask.map((row) => {
+                        const done = submittedRows.includes(row.player_id);
+                        const allDecided = row.answers.every((a) => myGrades[a.answer_id] !== undefined);
+                        return (
+                          <div key={row.player_id} className="bg-gray-50 rounded p-3 mb-3">
+                            <div className="font-bold mb-2">
+                              {row.player_name}&apos;s row
+                              {done && <span className="ml-2 text-xs text-green-700 font-bold">grades sent ✓</span>}
+                            </div>
+                            <ul className="space-y-2 mb-2">
+                              {row.answers.map((a) => (
+                                <li key={a.answer_id} className="flex justify-between items-center bg-white rounded p-2">
+                                  <div>
+                                    <span className="text-xs text-gray-500 uppercase">{a.category}</span>{' '}
+                                    <span className="font-medium">{a.text}</span>
+                                    <span className={`ml-2 text-xs font-bold ${a.suggestion ? 'text-green-700' : 'text-red-700'}`}>
+                                      validator: {a.suggestion ? 'valid ✓' : 'invalid ✗'} (suggestion — you decide)
+                                    </span>
+                                  </div>
+                                  {done ? (
+                                    <span className={`text-xs font-bold ${myGrades[a.answer_id] ? 'text-green-700' : 'text-red-700'}`}>
+                                      {myGrades[a.answer_id] ? 'valid' : 'invalid'}
+                                    </span>
+                                  ) : (
+                                    <div className="flex gap-2">
+                                      <button onClick={() => setMyGrades((g) => ({ ...g, [a.answer_id]: true }))}
+                                        className={`text-xs font-bold py-1 px-3 rounded-md ${myGrades[a.answer_id] === true ? 'bg-green-600 text-white' : 'bg-gray-200 text-gray-800'}`}>
+                                        Valid
+                                      </button>
+                                      <button onClick={() => setMyGrades((g) => ({ ...g, [a.answer_id]: false }))}
+                                        className={`text-xs font-bold py-1 px-3 rounded-md ${myGrades[a.answer_id] === false ? 'bg-red-600 text-white' : 'bg-gray-200 text-gray-800'}`}>
+                                        Invalid
+                                      </button>
+                                    </div>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                            {!done && (
+                              <button
+                                disabled={!allDecided}
+                                onClick={() => {
+                                  const grades: Record<string, boolean> = {};
+                                  for (const a of row.answers) grades[a.answer_id] = myGrades[a.answer_id] ?? false;
+                                  socketRef.current?.emit('grade_row', { grades });
+                                  setSubmittedRows((prev) => [...prev, row.player_id]);
+                                }}
+                                className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white text-sm font-bold py-1 px-4 rounded-md">
+                                {allDecided ? 'Send row grades' : 'Decide every cell first'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   ) : (
-                    <p className="text-gray-500">You have nothing to grade this round (or no marker assignment arrived). Results come automatically.</p>
+                    <p className="text-gray-500 mb-4">You have no row to grade this round — disputes welcome.</p>
                   )}
+
+                  <div className="flex gap-3">
+                    {iAmHost && (
+                      <>
+                        <button onClick={() => socketRef.current?.emit('force_end_grading')}
+                          className="bg-orange-600 hover:bg-orange-700 text-white font-bold py-2 px-4 rounded-md text-sm">
+                          Force-end grading (ungraded → validator)
+                        </button>
+                        <button onClick={() => socketRef.current?.emit('end_game')}
+                          className="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded-md text-sm">
+                          End Game
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
 
               {round?.status === 'scored' && lastScored && (
                 <div>
-                  <h2 className="text-2xl font-bold text-gray-800 mb-2">Round {round.letter} scored</h2>
+                  <h2 className="text-2xl font-bold text-gray-800 mb-2">
+                    Round &ldquo;{round.letter?.toUpperCase()}&rdquo; scored
+                  </h2>
                   <table className="w-full text-sm mb-4">
                     <thead>
                       <tr className="bg-indigo-50">
-                        <th className="p-2 text-left">Player</th><th className="p-2 text-left">Answer</th>
-                        <th className="p-2 text-left">Valid?</th><th className="p-2 text-right">Points</th>
+                        <th className="p-2 text-left">Player</th>
+                        {CATEGORIES.map(({ key, label }) => <th key={key} className="p-2 text-center">{label}</th>)}
+                        <th className="p-2 text-right">Round total</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {lastScored.results.map((r) => (
-                        <tr key={r.player_id} className="border-b">
-                          <td className="p-2 font-medium">{nameOfSelf(r.player_id)}</td>
-                          <td className="p-2">{r.text || '—'}</td>
-                          <td className="p-2">{r.valid ? <span className="text-green-700 font-bold">✓</span> : <span className="text-red-700 font-bold">✗</span>}</td>
-                          <td className="p-2 text-right font-bold">{r.points}</td>
+                      {ledger.map(({ player, perCat, total }) => (
+                        <tr key={player.id} className="border-b">
+                          <td className="p-2 font-medium">
+                            {player.name}
+                            {player.is_host && <span className="ml-1 text-xs bg-indigo-600 text-white px-1.5 py-0.5 rounded">host</span>}
+                          </td>
+                          {CATEGORIES.map(({ key }) => {
+                            const cell = perCat[key];
+                            return (
+                              <td key={key} className="p-2 text-center">
+                                {cell ? (
+                                  <span className={cell.points > 0 ? 'text-green-700 font-bold' : 'text-red-700 font-bold'}>
+                                    {cell.points} {cell.valid ? '✓' : '✗'}
+                                  </span>
+                                ) : (
+                                  <span className="text-gray-300">—</span>
+                                )}
+                              </td>
+                            );
+                          })}
+                          <td className="p-2 text-right font-bold">{total}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+
+                  <h3 className="text-lg font-bold text-gray-800 mb-2">Revealed answers</h3>
+                  <ul className="space-y-1 mb-4 text-sm">
+                    {lastScored.results.map((r) => (
+                      <li key={r.answer_id} className="flex justify-between bg-gray-50 rounded p-2">
+                        <span>
+                          <span className="font-medium">{snapshot.players.find((p) => p.id === r.player_id)?.name ?? '?'}</span>
+                          <span className="text-xs text-gray-500"> — {r.category}</span>: {r.text || '—'}
+                        </span>
+                        <span className={`font-bold ${r.valid ? 'text-green-700' : 'text-red-700'}`}>
+                          {r.valid ? '✓' : '✗'} {r.points} pts
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+
                   {lastScored.transfers.length > 0 && (
                     <div className="bg-orange-50 rounded p-3 mb-4 text-sm">
                       <h3 className="font-bold mb-1">Dispute outcomes (loser pays 3)</h3>
-                      {lastScored.transfers.map((t) => (
-                        <p key={t.answer_id}>
-                          Dispute {t.upheld ? 'upheld' : 'rejected'}: {nameOfSelf(t.loser_id)} pays {t.points} to {nameOfSelf(t.winner_id)}
+                      {lastScored.transfers.map((t, i) => (
+                        <p key={i}>
+                          Dispute {t.upheld ? 'upheld' : 'rejected'}: {snapshot.players.find((p) => p.id === t.loser_id)?.name ?? '?'} pays {t.points} to {snapshot.players.find((p) => p.id === t.winner_id)?.name ?? '?'}
                         </p>
                       ))}
                     </div>
                   )}
+
                   <h3 className="text-lg font-bold mb-2">Totals</h3>
                   <ul className="space-y-1 mb-4">
                     {snapshot.players.map((p) => (

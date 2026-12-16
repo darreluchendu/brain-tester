@@ -72,7 +72,9 @@ def _plural_variants(canon: str) -> list[str]:
 
 
 def validate(answer: str, letter: str) -> bool:
-    """True if `answer` is a valid animal/place/object starting with `letter`.
+    """True if `answer` is a valid animal/place/object (any corpus) starting
+    with `letter`. Legacy union check — rules v2 grades per category via
+    validate_in_category.
 
     Normalize → starts-with(letter) → exact membership → plural fallback.
     """
@@ -89,14 +91,36 @@ def validate(answer: str, letter: str) -> bool:
     return False
 
 
+def validate_in_category(answer: str, letter: str, category: str) -> bool:
+    """Validator for one filed answer (rules v2) — final authority for
+    disputed answers and the fallback for rows no Marker graded.
+
+    name            -> letter-match only (proper names have no corpus).
+    animal/place/thing -> that corpus (+ curated overrides), plural fallback.
+    """
+    letter_c = canonical(letter)
+    canon = canonical(answer)
+    if not canon or not letter_c or canon[0] != letter_c[0]:
+        return False
+    if category == "name":
+        return True
+    known = CATEGORY_CORPORA.get(category, frozenset()) | OVERRIDES
+    if canon in known:
+        return True
+    return any(variant in known for variant in _plural_variants(canon))
+
+
+CATEGORY_CORPORA = {"animal": ANIMALS, "place": PLACES, "thing": OBJECTS}
+
+
 def categories(answer: str) -> list[str]:
-    """Which category lists contain the canonicalized answer (for UI/dispute)."""
+    """Which category corpora contain the canonicalized answer (for UI/dispute)."""
     canon = canonical(answer)
     out = []
     if canon in ANIMALS:
         out.append("animal")
-    if canon in OBJECTS:
-        out.append("object")
     if canon in PLACES:
         out.append("place")
+    if canon in OBJECTS:
+        out.append("thing")
     return out

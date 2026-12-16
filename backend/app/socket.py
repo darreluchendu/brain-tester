@@ -2,15 +2,17 @@
 """Socket.IO event handlers for the letter word game (issue #10).
 
 Client -> server events:
-    join_session   {public_id, username}
-    start_game     {countdown?}            host only; session must be waiting
-    pick_letter    {letter}                round picker only
-    submit_answer  {text}
-    dispute_answer {answer_id}             any player except the submitter, while submitting
-    set_countdown  {seconds}               host only, before the first submission
-    submit_grade   {answer_id, valid}      assigned marker only, while grading
-    end_game       {}                      host only
-    restart_session {}                     host only; resets scores/letters, keeps players
+    join_session     {public_id, username}
+    start_game       {countdown?}          host only; session must be waiting
+    pick_letter      {letter}              round picker only
+    submit_answer    {category, text}      one cell per player per round (rules v2)
+    dispute_answer   {answer_id}           any player except the submitter's row, while grading; blind
+    set_countdown    {seconds}             host only, before the first submission
+    grade_row        {target_player_id, grades:{answer_id: valid}}
+                                          assigned marker only; grades the whole row at once
+    force_end_grading {}                   host only; scores now, ungraded cells fall back to the validator
+    end_game         {}                    host only
+    restart_session  {}                    host only; resets scores/letters, keeps players
 
 Server -> client events:
     session_state    full snapshot (state, players, totals, active round w/ live submissions)
@@ -20,10 +22,15 @@ Server -> client events:
     letter_chosen    {round_id, letter}             to room
     countdown_started {round_id, ends_at}           to room (first submission starts it)
     countdown_updated {countdown_seconds}           to room (host override)
-    submission       {round_id, answer_id, player_id, name, text}  to room (live feed)
-    dispute_raised   {round_id, answer_id, disputer_id, name}      to room
-    grading_started  {round_id, letter, deadline, assignments:[{answer_id, text,
-                     player_name, grader_id, grader_name, suggestion}]}  to room
+    submission       {round_id, answer_id, player_id, name,  to room (NO words — v2 hides them)
+                     category}
+    submission_ok    {round_id, answer_id, category, text}   to the submitter only
+    dispute_raised   {round_id, answer_id, category, text,   to room (the dispute REVEALS the word)
+                     player_id, player_name, disputer_id, disputer_name}
+    grading_started  {round_id, letter,                   to room (callouts only — NO words)
+                     callouts:[{target_player_id, target_name, grader_id, grader_name}]}
+    grading_task     {round_id, rows:[{player_id, player_name, grader_id, grader_name,
+                     answers:[{answer_id, category, text, suggestion}]}]}   to each marker only
     grade_progress   {round_id, graded, total}      to room
     round_scored     {round_id, letter, results:[{player_id, name, text, valid, points}],
                      transfers:[{answer_id, upheld, winner_id, loser_id, points}], totals}
@@ -66,9 +73,9 @@ sio = socketio.AsyncServer(
 _sid_player: dict[str, str] = {}
 _player_sids: dict[str, set[str]] = {}
 
-# Background timers (countdown / grading deadline), keyed by round id. Each
-# re-checks DB status before acting, so a stale task after a restart or game
-# end is a harmless no-op.
+# Background timers (countdown), keyed by round id. Each re-checks DB status
+# before acting, so a stale task after a restart or game end is a harmless
+# no-op. Grading has NO deadline (rules v2): the host can force-end it.
 _timers: dict[str, asyncio.Task] = {}
 
 
@@ -107,9 +114,11 @@ async def _sender_player(sid, db):
         return None
 
 
-async def _session_state(db, session, to):
+async def _session_state(db, session, to, for_player_id=None):
     """Full snapshot for resume: players, totals, active round incl. live
-    submissions and disputes."""
+    submission progress and disputes. Words are hidden (rules v2) — only a
+    private snapshot (for_player_id set) additionally carries that player's
+    own filed cells."""
     players = db.query(models.Player).filter(models.Player.session_id == session.id).order_by(models.Player.joined_at.asc()).all()
     players_by_id = {str(p.id): p for p in players}
     rnd = _active_round(db, session)
@@ -129,11 +138,15 @@ async def _session_state(db, session, to):
             "picker_name": players_by_id[str(rnd.picker_player_id)].display_name if rnd.picker_player_id else None,
             "countdown_seconds": rnd.countdown_seconds,
             "countdown_end_at": rnd.countdown_end_at.isoformat() if rnd.countdown_end_at else None,
-            "grading_deadline": rnd.grading_deadline.isoformat() if rnd.grading_deadline else None,
-            "submissions": [{"answer_id": str(a.id), "player_id": str(a.player_id), "name": players_by_id.get(str(a.player_id)).display_name if str(a.player_id) in players_by_id else "?", "text": a.text} for a in answers],
+            "submissions": [{"answer_id": str(a.id), "player_id": str(a.player_id), "name": players_by_id.get(str(a.player_id)).display_name if str(a.player_id) in players_by_id else "?", "category": a.category} for a in answers],
             "disputes": [{"answer_id": str(d.answer_id), "disputer_id": str(d.disputer_player_id)}
                          for d in db.query(models.Dispute).join(models.Answer, models.Dispute.answer_id == models.Answer.id).filter(models.Answer.round_id == rnd.id).all()],
         }
+        if for_player_id:
+            payload["round"]["my_answers"] = [
+                {"answer_id": str(a.id), "category": a.category, "text": a.text}
+                for a in answers if str(a.player_id) == str(for_player_id)
+            ]
     await sio.emit("session_state", payload, to=to)
 
 
@@ -141,40 +154,19 @@ async def _emit_room_event(db, session, event, payload):
     await sio.emit(event, payload, room=_room(session))
 
 
-async def _schedule_grading_deadline(rnd):
-    """Timer that scores the round when the grading window expires; answers
-    still ungraded fall back to the validator recommendation."""
-    if rnd.grading_deadline is None:
-        return
-    _timers[str(rnd.id)] = asyncio.create_task(_grading_timeout_task(str(rnd.id), rnd.grading_deadline))
-
-
-async def _grading_timeout_task(round_id_str: str, deadline: datetime):
-    await asyncio.sleep(max(0.0, (deadline - datetime.now(timezone.utc)).total_seconds()))
-    db = SessionLocal()
-    try:
-        rnd = db.get(models.Round, uuid.UUID(round_id_str))
-        if rnd is None or rnd.status != "grading":
-            return
-        session = db.get(models.Session, rnd.session_id)
-        await _score_and_continue(db, session, rnd)
-    finally:
-        db.close()
-
-
 async def _broadcast_grading(db, session, payload):
-    """Public grading info (NO validator suggestions — submissions are already
-    public, but suggestions are the markers' private aid) plus a private
-    grading_task per connected marker with their assignments + suggestions."""
-    public = {**payload, "assignments": [{k: v for k, v in a.items() if k != "suggestion"} for a in payload["assignments"]]}
-    await _emit_room_event(db, session, "grading_started", public)
-    by_grader: dict[str, list] = {}
-    for a in payload["assignments"]:
-        if a["grader_id"]:
-            by_grader.setdefault(a["grader_id"], []).append(a)
-    for grader_id, items in by_grader.items():
+    """Public grading info is callouts ONLY (rules v2: words are hidden during
+    grading — no text, no suggestions); each connected marker gets a private
+    grading_task with their assigned row(s) incl. the validator suggestions."""
+    callouts = [{"target_player_id": r["player_id"], "target_name": r["player_name"],
+                 "grader_id": r["grader_id"], "grader_name": r["grader_name"]} for r in payload["rows"]]
+    await _emit_room_event(db, session, "grading_started", {
+        "round_id": payload["round_id"], "letter": payload["letter"], "callouts": callouts,
+    })
+    for grader_id in {r["grader_id"] for r in payload["rows"] if r["grader_id"]}:
+        tasks = [r for r in payload["rows"] if r["grader_id"] == grader_id]
         for sid in _player_sids.get(grader_id, set()):
-            await sio.emit("grading_task", {"round_id": payload["round_id"], "assignments": items}, to=sid)
+            await sio.emit("grading_task", {"round_id": payload["round_id"], "rows": tasks}, to=sid)
 
 
 async def _score_and_continue(db, session, rnd):
@@ -221,12 +213,11 @@ async def _lazy_advance(db, session):
         payload = game.begin_grading(db, rnd, all_player_ids)
         db.commit()
         await _broadcast_grading(db, session, payload)
-        await _schedule_grading_deadline(rnd)
         return
     if rnd.status == "grading":
         answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).count()
         graded = db.query(models.Grade).join(models.Answer, models.Grade.answer_id == models.Answer.id).filter(models.Answer.round_id == rnd.id).count()
-        if graded >= answers or (rnd.grading_deadline and rnd.grading_deadline <= now):
+        if graded >= answers:
             await _score_and_continue(db, session, rnd)
             return
         # Grading still open: re-broadcast tasks so resumed markers see them.
@@ -307,7 +298,7 @@ async def join_session(sid, data):
         # tell THIS client who it is (the room event is for everyone else)
         await sio.emit("join_ok", {"player_id": str(player.id), "display_name": username}, to=sid)
         await _emit_room_event(db, session, "player_joined", {"player_id": str(player.id), "display_name": username})
-        await _session_state(db, session, sid)
+        await _session_state(db, session, sid, for_player_id=str(player.id))
     finally:
         db.close()
 
@@ -376,19 +367,27 @@ async def submit_answer(sid, data):
         if rnd is None or rnd.status != "submitting":
             await sio.emit("error", {"msg": "No round is open for submissions"}, to=sid)
             return
+        category = (data or {}).get("category") or ""
         text = (data or {}).get("text") or ""
-        answer = game.record_submission(db, rnd, player, text)
+        answer = game.record_submission(db, rnd, player, category, text)
         if answer is None:
-            await sio.emit("error", {"msg": "Rejected: wrong letter, empty, or already submitted"}, to=sid)
+            await sio.emit("error", {"msg": "Rejected: unknown category, wrong letter, empty, or cell already submitted"}, to=sid)
             return
         db.commit()
+        # Words stay private (rules v2): the room sees progress, the submitter sees confirmation.
         await _emit_room_event(db, session, "submission", {
             "round_id": str(rnd.id),
             "answer_id": str(answer.id),
             "player_id": str(player.id),
             "name": player.display_name,
-            "text": answer.text,
+            "category": answer.category,
         })
+        await sio.emit("submission_ok", {
+            "round_id": str(rnd.id),
+            "answer_id": str(answer.id),
+            "category": answer.category,
+            "text": answer.text,
+        }, to=sid)
         # Countdown starts with the FIRST submission (issue #4).
         if rnd.countdown_end_at is None:
             rnd.countdown_end_at = datetime.now(timezone.utc) + timedelta(seconds=rnd.countdown_seconds)
@@ -415,7 +414,6 @@ async def _countdown_task(round_id_str: str):
         payload = game.begin_grading(db, rnd, all_player_ids)
         db.commit()
         await _broadcast_grading(db, session, payload)
-        await _schedule_grading_deadline(rnd)
     finally:
         db.close()
 
@@ -450,8 +448,8 @@ async def dispute_answer(sid, data):
             return
         session = db.get(models.Session, player.session_id)
         rnd = _active_round(db, session)
-        if rnd is None or rnd.status != "submitting":
-            await sio.emit("error", {"msg": "Disputes are open only while a round is submitting"}, to=sid)
+        if rnd is None or rnd.status != "grading":
+            await sio.emit("error", {"msg": "Disputes are open only while a round is grading"}, to=sid)
             return
         try:
             answer_id = uuid.UUID((data or {}).get("answer_id") or "")
@@ -464,21 +462,30 @@ async def dispute_answer(sid, data):
             return
         dispute = game.record_dispute(db, rnd, player, answer)
         if dispute is None:
-            await sio.emit("error", {"msg": "Cannot dispute your own answer or already disputed"}, to=sid)
+            await sio.emit("error", {"msg": "Cannot dispute: own row, answer already disputed, or you already disputed this round"}, to=sid)
             return
         db.commit()
+        # The dispute act REVEALS the word publicly (rules v2).
+        submitter = db.get(models.Player, answer.player_id)
         await _emit_room_event(db, session, "dispute_raised", {
             "round_id": str(rnd.id),
             "answer_id": str(answer.id),
+            "category": answer.category,
+            "text": answer.text,
+            "player_id": str(answer.player_id),
+            "player_name": submitter.display_name if submitter else "?",
             "disputer_id": str(player.id),
-            "name": player.display_name,
+            "disputer_name": player.display_name,
         })
     finally:
         db.close()
 
 
 @sio.event
-async def submit_grade(sid, data):
+async def grade_row(sid, data):
+    """Marker grades their assigned player's WHOLE row in one emit (rules v2:
+    grades: {answer_id(str): valid}). record_grade enforces the assignment
+    and the one-grade-per-answer invariant per cell."""
     db = SessionLocal()
     try:
         player = await _sender_player(sid, db)
@@ -489,15 +496,21 @@ async def submit_grade(sid, data):
         if rnd is None or rnd.status != "grading":
             await sio.emit("error", {"msg": "No round is open for grading"}, to=sid)
             return
-        try:
-            answer_id = uuid.UUID((data or {}).get("answer_id") or "")
-        except ValueError:
-            await sio.emit("error", {"msg": "Invalid answer id"}, to=sid)
+        grades = (data or {}).get("grades") or {}
+        if not isinstance(grades, dict) or not grades:
+            await sio.emit("error", {"msg": "grades must be a non-empty {answer_id: valid} map"}, to=sid)
             return
-        valid = bool((data or {}).get("valid"))
-        grade = game.record_grade(db, rnd, player, answer_id, valid)
-        if grade is None:
-            await sio.emit("error", {"msg": "Not your assignment or already graded"}, to=sid)
+        graded_any = False
+        for answer_id_str, valid in grades.items():
+            try:
+                answer_id = uuid.UUID(answer_id_str)
+            except (ValueError, TypeError):
+                continue
+            grade = game.record_grade(db, rnd, player, answer_id, bool(valid))
+            if grade is not None:
+                graded_any = True
+        if not graded_any:
+            await sio.emit("error", {"msg": "Nothing graded: not your assignment or row already graded"}, to=sid)
             return
         db.commit()
         total = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).count()
@@ -505,6 +518,26 @@ async def submit_grade(sid, data):
         await _emit_room_event(db, session, "grade_progress", {"round_id": str(rnd.id), "graded": graded, "total": total})
         if graded >= total:
             await _score_and_continue(db, session, rnd)
+    finally:
+        db.close()
+
+
+@sio.event
+async def force_end_grading(sid, data=None):
+    """Host escape hatch (rules v2): grading has no timer; the host may end it
+    early — cells no marker graded fall back to the validator at scoring."""
+    db = SessionLocal()
+    try:
+        player = await _sender_player(sid, db)
+        if player is None or not player.is_host:
+            await sio.emit("error", {"msg": "Only the host can force-end grading"}, to=sid)
+            return
+        session = db.get(models.Session, player.session_id)
+        rnd = _active_round(db, session)
+        if rnd is None or rnd.status != "grading":
+            await sio.emit("error", {"msg": "No round is open for grading"}, to=sid)
+            return
+        await _score_and_continue(db, session, rnd)
     finally:
         db.close()
 

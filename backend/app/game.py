@@ -1,25 +1,28 @@
-"""Core game logic for the letter word game.
+"""Core game logic for the letter word game (rules v2).
 
 Pure functions (grader assignment, scoring, totals) are database-free and
 unit-tested; the DB glue at the bottom is driven by app/socket.py's event
-handlers. Rules are frozen by the resolutions on issues #3, #4 and #5 and
-recorded in CONTEXT.md.
+handlers. Each round a player files four cells (NAME, ANIMAL, PLACE, THING,
+all starting with the picked letter); one peer Marker grades each player's
+whole row; blind Disputes raised during grading are arbitrated by the
+validator at scoring. Rules are frozen by the resolutions on issues #3, #4
+and #5 plus the 2026-12-16 revisions recorded in CONTEXT.md.
 """
 from __future__ import annotations
 
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy.orm import Session as DBSession
 
 from . import models, validation
 
-# --- frozen rule constants (issues #3/#4/#5) ---
-DEFAULT_COUNTDOWN_SECONDS = 30   # host may override per round
-GRADING_WINDOW_SECONDS = 60      # marker deadline; validator suggestion is the fallback
-UNIQUE_POINTS = 10               # valid answer no other valid answer matches
-SHARED_POINTS = 5                # valid answer matching at least one other valid answer
+# --- frozen rule constants (issues #3/#4/#5 + 2026-12-16 revisions) ---
+DEFAULT_COUNTDOWN_SECONDS = 30   # host may override per round; starts at first submission
+CATEGORIES = ("name", "animal", "place", "thing")  # rules v2: one cell per category per round
+UNIQUE_POINTS = 10               # valid answer no other valid answer matches IN ITS CATEGORY
+SHARED_POINTS = 5                # valid answer matching 1+ other valid answer in the same category
 DISPUTE_TRANSFER = 3             # per resolved dispute: loser pays winner
 MIN_PLAYERS_TO_START = 2
 
@@ -55,11 +58,11 @@ def assign_graders(submitter_ids: list[str], candidate_ids: list[str]) -> dict[s
     return {submitter_ids[i]: submitter_ids[(i + 1) % n] for i in range(n)}
 
 
-def arbitration_valid(answer_text: str, letter: str) -> bool:
+def arbitration_valid(answer_text: str, letter: str, category: str) -> bool:
     """Validator verdict — final authority for disputed answers and the
-    recommendation fallback for answers no human graded (validator-managed
-    answers, missed grading deadline)."""
-    return validation.validate(answer_text, letter)
+    fallback for cells no Marker graded (host force-end). NAME: letter-match
+    only; ANIMAL/PLACE/THING: category corpus with plural fallback."""
+    return validation.validate_in_category(answer_text, letter, category)
 
 
 def compute_round_scores(
@@ -68,36 +71,39 @@ def compute_round_scores(
     grades_by_answer: dict[str, bool],
     disputes: list[dict],
 ) -> tuple[list[dict], list[dict]]:
-    """Pure scoring core for one scored round.
+    """Pure scoring core for one scored round (rules v2).
 
-    answers: [{answer_id, player_id, text}]
+    answers: [{answer_id, player_id, category, text}]
     grades_by_answer: {answer_id(str) -> marker verdict bool}
     disputes: [{answer_id, disputer_id}]
 
     Validity per answer: disputed -> validator arbitration (overrides marker);
-    graded -> marker verdict (final say); ungraded -> validator recommendation.
-    Points among VALID answers only: unique canonical word -> 10, shared -> 5.
-    Every resolved dispute transfers 3 points from the losing side to the
-    winner (upheld: submitter loses; rejected: disputer loses).
+    graded -> marker verdict (final say); ungraded -> validator suggestion
+    (host force-end fallback). Points among VALID answers only, shared-ness is
+    PER CATEGORY: same canonical word filed in the same category by 2+ valid
+    answers -> 5 each; unique within its category -> 10. Every resolved
+    dispute transfers 3 points from the losing side to the winner (upheld:
+    submitter loses; rejected: disputer loses).
 
-    Returns (results, transfers); results carry per-player points and validity.
+    Returns (results, transfers); results carry per-cell points and validity.
     """
-    valid_texts: dict[str, int] = {}
+    valid_cells: dict[tuple[str, str], int] = {}
     for a in answers:
         if _answer_valid(a, letter, grades_by_answer, disputes):
-            key = validation.canonical(a["text"])
-            valid_texts[key] = valid_texts.get(key, 0) + 1
+            key = (a.get("category") or "", validation.canonical(a["text"]))
+            valid_cells[key] = valid_cells.get(key, 0) + 1
 
     results = []
     for a in answers:
         valid = _answer_valid(a, letter, grades_by_answer, disputes)
-        key = validation.canonical(a["text"])
+        key = (a.get("category") or "", validation.canonical(a["text"]))
         points = 0
         if valid:
-            points = UNIQUE_POINTS if valid_texts.get(key, 0) == 1 else SHARED_POINTS
+            points = UNIQUE_POINTS if valid_cells[key] == 1 else SHARED_POINTS
         results.append({
             "answer_id": a["answer_id"],
             "player_id": a["player_id"],
+            "category": a.get("category"),
             "text": a["text"],
             "valid": valid,
             "points": points,
@@ -109,7 +115,7 @@ def compute_round_scores(
         ans = by_answer_id.get(str(d["answer_id"]))
         if ans is None:
             continue
-        upheld = not arbitration_valid(ans["text"], letter)  # validator says invalid
+        upheld = not arbitration_valid(ans["text"], letter, ans.get("category") or "")  # validator says invalid
         winner_id = d["disputer_id"] if upheld else ans["player_id"]
         loser_id = ans["player_id"] if upheld else d["disputer_id"]
         transfers.append({
@@ -123,13 +129,14 @@ def compute_round_scores(
 
 
 def _answer_valid(answer: dict, letter: str, grades_by_answer: dict, disputes: list) -> bool:
+    cat = answer.get("category") or ""
     disputed = any(str(d["answer_id"]) == str(answer["answer_id"]) for d in disputes)
     if disputed:
-        return arbitration_valid(answer["text"], letter)  # validator arbitrates
+        return arbitration_valid(answer["text"], letter, cat)  # validator arbitrates
     aid = str(answer["answer_id"])
     if aid in grades_by_answer:
         return grades_by_answer[aid]  # marker has final say
-    return arbitration_valid(answer["text"], letter)  # recommendation fallback
+    return arbitration_valid(answer["text"], letter, cat)  # force-end fallback
 
 
 def compute_totals(results_by_round: list[list[dict]], transfers_by_round: list[list[dict]]) -> dict[str, int]:
@@ -222,12 +229,16 @@ def begin_submission(db: DBSession, rnd: models.Round, letter: str) -> None:
     db.flush()
 
 
-def record_submission(db: DBSession, rnd: models.Round, player: models.Player, text: str) -> Optional[models.Answer]:
-    """One Answer per player per round; letter-match enforced (canonical form).
-    Returns None if the player already submitted or the text fails the letter check."""
+def record_submission(db: DBSession, rnd: models.Round, player: models.Player, category: str, text: str) -> Optional[models.Answer]:
+    """One Answer per player per CATEGORY per round (rules v2); letter-match
+    enforced (canonical form). Returns None if the category is unknown, the
+    cell is already submitted, or the text fails the letter check."""
+    if category not in CATEGORIES:
+        return None
     existing = (
         db.query(models.Answer)
-        .filter(models.Answer.round_id == rnd.id, models.Answer.player_id == player.id)
+        .filter(models.Answer.round_id == rnd.id, models.Answer.player_id == player.id,
+                models.Answer.category == category)
         .first()
     )
     if existing:
@@ -235,26 +246,31 @@ def record_submission(db: DBSession, rnd: models.Round, player: models.Player, t
     canon = validation.canonical(text)
     if not canon or canon[0] != rnd.letter:
         return None
-    answer = models.Answer(round_id=rnd.id, player_id=player.id, text=text)
+    answer = models.Answer(round_id=rnd.id, player_id=player.id, category=category, text=text)
     db.add(answer)
     db.flush()
     return answer
 
 
 def record_dispute(db: DBSession, rnd: models.Round, player: models.Player, answer: models.Answer) -> Optional[models.Dispute]:
-    """Disputes are open only while the round is active (submitting); the
-    submitter cannot dispute their own answer; one dispute per player per answer."""
-    if rnd.status != "submitting":
+    """Disputes open only during the grading phase (rules v2); blind — the
+    raise reveals the word. Limits: not the submitter's own cell; ONE dispute
+    per answer per round (first come wins — the DB unique constraint on
+    answer_id is the race arbiter); ONE dispute per player per round."""
+    if rnd.status != "grading":
         return None
     if str(answer.player_id) == str(player.id):
         return None
-    existing = (
+    if db.query(models.Dispute).filter(models.Dispute.answer_id == answer.id).first():
+        return None  # answer already disputed this round
+    already = (
         db.query(models.Dispute)
-        .filter(models.Dispute.answer_id == answer.id, models.Dispute.disputer_player_id == player.id)
+        .join(models.Answer, models.Dispute.answer_id == models.Answer.id)
+        .filter(models.Answer.round_id == rnd.id, models.Dispute.disputer_player_id == player.id)
         .first()
     )
-    if existing:
-        return None
+    if already:
+        return None  # one dispute per player per round
     dispute = models.Dispute(answer_id=answer.id, disputer_player_id=player.id)
     db.add(dispute)
     db.flush()
@@ -262,39 +278,46 @@ def record_dispute(db: DBSession, rnd: models.Round, player: models.Player, answ
 
 
 def grading_payload(db: DBSession, rnd: models.Round) -> dict:
-    """Broadcast payload for the grading phase: every answer with its assigned
-    marker and the validator suggestion. Built from the stored grader_map, so
-    it is safe to re-emit when clients resume mid-grading."""
+    """Grading-phase data: one ROW per submitting player with their filed
+    answers and the assigned marker. Words + suggestions travel ONLY in the
+    private grading_task emits (socket.py splits the public callouts from the
+    private tasks). Built from the stored grader_map, so it is safe to
+    re-emit when clients resume mid-grading."""
     answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).all()
     players_by_id = {str(p.id): p for p in db.query(models.Player).filter(models.Player.session_id == rnd.session_id).all()}
     grader_map = rnd.grader_map or {}
-    assignments = []
+    rows: dict[str, dict] = {}
     for a in answers:
-        grader_id = grader_map.get(str(a.player_id))
-        gp = players_by_id.get(grader_id)
-        pp = players_by_id.get(str(a.player_id))
-        assignments.append({
+        target = str(a.player_id)
+        row = rows.get(target)
+        if row is None:
+            tp = players_by_id.get(target)
+            row = rows[target] = {
+                "player_id": target,
+                "player_name": tp.display_name if tp else "?",
+                "grader_id": grader_map.get(target),
+                "answers": [],
+            }
+        row["answers"].append({
             "answer_id": str(a.id),
-            "player_id": str(a.player_id),
-            "player_name": pp.display_name if pp else "?",
+            "category": a.category,
             "text": a.text,
-            "grader_id": grader_id,
-            "grader_name": gp.display_name if gp else None,
-            "suggestion": arbitration_valid(a.text, rnd.letter or ""),
+            "suggestion": arbitration_valid(a.text, rnd.letter or "", a.category or ""),
         })
-    return {"round_id": str(rnd.id), "letter": rnd.letter,
-            "deadline": rnd.grading_deadline.isoformat() if rnd.grading_deadline else None,
-            "assignments": assignments}
+    for row in rows.values():
+        gp = players_by_id.get(row["grader_id"]) if row["grader_id"] else None
+        row["grader_name"] = gp.display_name if gp else None
+    return {"round_id": str(rnd.id), "letter": rnd.letter, "rows": list(rows.values())}
 
 
 def begin_grading(db: DBSession, rnd: models.Round, all_player_ids: list[str]) -> dict:
-    """Transition submitting -> grading: assign graders (injective, no
-    self-grading), set the deadline, and build the broadcast payload."""
+    """Transition submitting -> grading: assign one marker per submitting
+    player row (injective, no self-grading) and build the payload. No
+    deadline — grading waits for every marker; the host can force-end it."""
     answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).all()
-    submitter_ids = [str(a.player_id) for a in answers]
+    submitter_ids = sorted({str(a.player_id) for a in answers})
     rnd.grader_map = assign_graders(submitter_ids, all_player_ids) if submitter_ids else {}
     rnd.status = "grading"
-    rnd.grading_deadline = datetime.now(timezone.utc) + timedelta(seconds=GRADING_WINDOW_SECONDS)
     db.flush()
     return grading_payload(db, rnd)
 
@@ -324,7 +347,7 @@ def score_round(db: DBSession, rnd: models.Round) -> dict:
     answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).all()
     grades = {str(g.answer_id): g.valid for g in _grades_for_round(db, rnd.id)}
     disputes = _disputes_for_round(db, rnd.id)
-    answer_dicts = [{"answer_id": str(a.id), "player_id": str(a.player_id), "text": a.text} for a in answers]
+    answer_dicts = [{"answer_id": str(a.id), "player_id": str(a.player_id), "category": a.category, "text": a.text} for a in answers]
     results, transfers = compute_round_scores(rnd.letter or "", answer_dicts, grades, disputes)
     rnd.status = "scored"
     rnd.scored_at = datetime.now(timezone.utc)
@@ -350,7 +373,7 @@ def compute_totals_for_session(db: DBSession, session_id) -> dict[str, int]:
         answers = db.query(models.Answer).filter(models.Answer.round_id == rnd.id).all()
         grades = {str(g.answer_id): g.valid for g in _grades_for_round(db, rnd.id)}
         disputes = _disputes_for_round(db, rnd.id)
-        answer_dicts = [{"answer_id": str(a.id), "player_id": str(a.player_id), "text": a.text} for a in answers]
+        answer_dicts = [{"answer_id": str(a.id), "player_id": str(a.player_id), "category": a.category, "text": a.text} for a in answers]
         results, transfers = compute_round_scores(rnd.letter or "", answer_dicts, grades, disputes)
         all_results.append(results)
         all_transfers.append(transfers)

@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Letter Game — v2 prototypes (rules v2)</title>
+<style>
+  :root{ --bg:#0f1117; --panel:#171a23; --panel2:#1d212c; --line:#2a3040; --fg:#e8ebf2; --muted:#8b93a7; --accent:#5b8cff; --warn:#f5b942; --good:#3ecf8e; --bad:#ff5d5d; }
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+  main{max-width:1100px;margin:0 auto;padding:24px 16px 80px}
+  h1{font-size:20px;margin:0 0 4px}
+  .lede{color:var(--muted);margin:0 0 18px}
+  .variant{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin-top:14px}
+  .variant h2{margin:0 0 2px;font-size:16px}
+  .variant .note{color:var(--muted);font-size:12px;margin:0 0 12px}
+  .topbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin-bottom:10px}
+  .chip{background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:2px 10px;font-size:12px;color:var(--muted)}
+  .chip b{color:var(--fg)}
+  .totals{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .tot{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:6px 12px;font-size:13px}
+  .tot b{color:var(--accent)}
+  table.ledger{width:100%;border-collapse:collapse;font-size:13px}
+  table.ledger th,table.ledger td{border:1px solid var(--line);padding:5px 8px;text-align:left}
+  table.ledger th{background:var(--panel2);color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.4px}
+  td.word{color:var(--fg)} td.pts{text-align:right;color:var(--muted);min-width:34px}
+  .ok{color:var(--good)} .bad{color:var(--bad)} .blank{color:#555b6b;font-style:italic}
+  .hiddenword{background:var(--panel2);border:1px dashed var(--line);border-radius:6px;padding:1px 8px;color:var(--muted)}
+  .dcell{background:#3a1f24;border-color:var(--bad)}
+  .badge{display:inline-block;font-size:10px;font-weight:700;border-radius:99px;padding:1px 7px}
+  .badge.disp{background:var(--bad);color:#fff}
+  .badge.gr{background:var(--accent);color:#fff}
+  button.disp{background:transparent;border:1px solid var(--warn);color:var(--warn);border-radius:6px;padding:2px 8px;font-size:11px;cursor:pointer}
+  button.disp:hover{background:var(--warn);color:#000}
+  .callouts{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .callout{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12px;color:var(--muted)}
+  .callout b{color:var(--fg)}
+  .letters{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .lt{width:30px;height:30px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-weight:700;color:var(--muted)}
+  .lt.done{color:var(--good)} .lt.live{border-color:var(--warn);color:var(--warn)}
+  .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+  .cell{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px}
+  .cell .cat{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.4px;margin-bottom:4px}
+  .cell .val{font-size:14px;font-weight:600}
+  .side{display:flex;gap:14px;flex-wrap:wrap}
+  .panel{flex:1;min-width:260px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+  .panel h4{margin:0 0 6px;font-size:13px;color:var(--muted)}
+  ul.tight{margin:4px 0;padding-left:16px} ul.tight li{margin-bottom:4px}
+  .hostbtn{background:transparent;border:1px solid var(--accent);color:var(--accent);border-radius:6px;padding:3px 10px;font-size:12px;cursor:pointer}
+  .hint{font-size:11px;color:var(--warn);margin-top:6px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Letter Game — v2 prototypes</h1>
+  <p class="lede">Built against <b>rules v2</b> (see <a href="rules-v2.html">rules-v2.html</a>). Same mock state in all three: 3 players (Alice/Bob/Carol), letters A–D scored, letter E in <b>grading</b>. You are Alice. No grading timer; words hidden during grading; disputes are blind, public when raised, once per player per round, one per word.</p>
+
+  <!-- ============ VARIANT A : LEDGER BOARD ============ -->
+  <section class="variant">
+    <h2>Variant A — Ledger Board</h2>
+    <p class="note">Your requested shape: one row per player per letter, columns Letter · Name · Animal · Place · Thing · Round pts. Everything stays visible as the game fills in. Running totals as chips.</p>
+    <div class="topbar">
+      <span class="chip">session <b>brave-fox</b></span>
+      <span class="chip">round <b>5 / 26</b></span>
+      <span class="chip">letter <b style="color:var(--warn)">E</b></span>
+      <span class="chip">picker <b>Bob</b> (also playing)</span>
+      <span class="chip">phase <b>grading</b> — waits for all markers, no timer</span>
+    </div>
+    <div class="totals">
+      <span class="tot">Alice <b>113</b></span><span class="tot">Bob <b>132</b></span><span class="tot">Carol <b>95</b></span>
+      <span class="chip">Alice dispute budget: <b>1 left</b> · Bob <b>1</b> · Carol <b>1</b></span>
+    </div>
+    <div class="callouts">
+      <span class="callout"><b>Alice</b> is grading <b>Bob</b>'s row</span>
+      <span class="callout"><b>Bob</b> is grading <b>Carol</b>'s row</span>
+      <span class="callout"><b>Carol</b> is grading <b>Alice</b>'s row</span>
+    </div>
+    <table class="ledger">
+      <thead><tr><th>Letter</th><th>Player</th><th>Name</th><th>Animal</th><th>Place</th><th>Thing</th><th>Round pts</th></tr></thead>
+      <tbody>
+        <tr><td rowspan="3"><b>A</b></td><td>Alice</td><td class="word ok">Adam <span class="pts">10</span></td><td class="word ok">alligator <span class="pts">10</span></td><td class="word ok">Amsterdam <span class="pts">10</span></td><td class="word ok">anchor <span class="pts">10</span></td><td class="pts">40</td></tr>
+        <tr><td>Bob</td><td class="word ok">Aaron <span class="pts">10</span></td><td class="word ok">aardvark <span class="pts">10</span></td><td class="word ok">Athens <span class="pts">10</span></td><td class="word ok">apple <span class="pts">10</span></td><td class="pts">40</td></tr>
+        <tr><td>Carol</td><td class="blank">— <span class="pts">0</span></td><td class="word ok">cobra <span class="pts">10</span></td><td class="word ok">Cairo <span class="pts">10</span></td><td class="blank">— <span class="pts">0</span></td><td class="pts">20</td></tr>
+        <tr><td rowspan="3"><b>B</b></td><td>Alice</td><td class="word ok">Ben <span class="pts">10</span></td><td class="word ok">bat <span class="pts">5</span></td><td class="word ok">Berlin <span class="pts">10</span></td><td class="word ok">ball <span class="pts">10</span></td><td class="pts">35</td></tr>
+        <tr><td>Bob</td><td class="word ok">Bill <span class="pts">10</span></td><td class="word ok">bat <span class="pts">5</span></td><td class="word ok">Boston <span class="pts">10</span></td><td class="word ok">bike <span class="pts">10</span></td><td class="pts">35</td></tr>
+        <tr><td>Carol</td><td class="blank">— <span class="pts">0</span></td><td class="blank">— <span class="pts">0</span></td><td class="blank">— <span class="pts">0</span></td><td class="blank">— <span class="pts">0</span></td><td class="pts">0</td></tr>
+        <tr><td rowspan="3"><b>C</b></td><td>Alice</td><td class="word ok">Carlos <span class="pts">10</span></td><td class="word ok">cat <span class="pts">5</span></td><td class="word ok">Cairo <span class="pts">10</span></td><td class="word ok">clock <span class="pts">10</span></td><td class="pts">35</td></tr>
+        <tr><td>Bob</td><td class="word ok">Carl <span class="pts">10</span></td><td class="word ok">coyote <span class="pts">10</span></td><td class="word ok">Copenhagen <span class="pts">10</span></td><td class="word ok">computer <span class="pts">10</span></td><td class="pts">40</td></tr>
+        <tr><td>Carol</td><td class="word ok">Cal <span class="pts">10</span></td><td class="word ok">cat <span class="pts">5</span></td><td class="word ok">Caracas <span class="pts">10</span></td><td class="word ok">camera <span class="pts">10</span></td><td class="pts">35</td></tr>
+        <tr><td rowspan="3"><b>D</b></td><td>Alice</td><td class="word ok">Dana <span class="pts">10</span></td><td class="word ok">deer <span class="pts">10</span></td><td class="word ok">Delhi <span class="pts">10</span></td><td class="word ok">desk <span class="pts">10</span></td><td class="pts">40 <span class="badge gr">+3 dispute</span></td></tr>
+        <tr class="dcell"><td>Bob</td><td class="word ok">Dylan <span class="pts">10</span></td><td class="word ok">dachshund <span class="pts">10</span></td><td class="blank">— <span class="pts">0</span></td><td class="word bad">dolphin <span class="pts">0</span> <span class="badge disp">DISPUTED · upheld</span></td><td class="pts bad">17 <span class="pts">−3</span></td></tr>
+        <tr><td>Carol</td><td class="word ok">Dee <span class="pts">10</span></td><td class="word ok">dragon <span class="pts">10</span></td><td class="word ok">Dover <span class="pts">10</span></td><td class="word ok">doll <span class="pts">10</span></td><td class="pts">40</td></tr>
+        <tr><td rowspan="3" style="border-color:var(--warn)"><b style="color:var(--warn)">E</b><br><span class="chip" style="font-size:9px">live</span></td><td><b>Alice (you)</b></td><td><span class="hiddenword">Echo (yours)</span></td><td><span class="hiddenword">eagle (yours)</span></td><td><span class="hiddenword">Egypt (yours)</span></td><td><span class="hiddenword">eraser (yours)</span></td><td class="pts">pending</td></tr>
+        <tr><td>Bob <span class="chip" style="font-size:9px">your grading view</span></td><td class="word">Benny <span class="chip" style="font-size:9px">✓ name ok</span></td><td class="word">elephant <span class="chip" style="font-size:9px">✓ animal</span></td><td class="word">Edinburgh <span class="chip" style="font-size:9px">✓ place</span></td><td class="word">envelope <span class="chip" style="font-size:9px">✓ thing</span></td><td class="pts">pending</td></tr>
+        <tr><td>Carol</td><td colspan="4"><span class="hiddenword">hidden until grading/dispute/scoring</span></td><td class="pts">pending</td></tr>
+      </tbody>
+    </table>
+    <p class="hint">As Alice (viewing): your own E row shows your submitted words; <b>Bob's row is visible because you are his marker</b> (words + private validator suggestions); Carol's row stays hidden. Blind-dispute buttons matter for hidden rows — raising a dispute reveals that word to everyone. You cannot dispute your own row.</p>
+    <div class="callouts"><button class="disp">Dispute Bob · NAME</button><button class="disp">Dispute Bob · ANIMAL</button><button class="disp">Dispute Bob · PLACE</button><button class="disp">Dispute Bob · THING</button><button class="disp">Dispute Carol · NAME</button><button class="disp">…</button></div>
+  </section>
+
+  <!-- ============ VARIANT B : 26-ROW MATRIX ============ -->
+  <section class="variant">
+    <h2>Variant B — 26-Row Matrix</h2>
+    <p class="note">Every letter A–Z is a row, all at once — the whole game visible top to bottom. Each scored cell shows word + pts; blanks shown as dashes. Live row is highlighted; future rows empty.</p>
+    <div class="topbar">
+      <span class="chip">round <b>5 / 26</b></span><span class="chip">letter <b style="color:var(--warn)">E</b></span><span class="chip">picker <b>Bob</b></span><span class="chip">phase <b>grading</b></span>
+      <span class="chip">Alice <b>113</b> · Bob <b>132</b> · Carol <b>95</b></span>
+    </div>
+    <div class="callouts">
+      <span class="callout"><b>Alice</b> → grading <b>Bob</b></span><span class="callout"><b>Bob</b> → grading <b>Carol</b></span><span class="callout"><b>Carol</b> → grading <b>Alice</b></span>
+      <span class="hint">no grading timer · disputes: 1 per player per round, blind until raised</span>
+    </div>
+    <table class="ledger">
+      <thead><tr><th></th><th>Alice — name / animal / place / thing</th><th>Bob — name / animal / place / thing</th><th>Carol — name / animal / place / thing</th><th>Round</th></tr></thead>
+      <tbody>
+        <tr><td><b>A</b></td><td>Adam 10 · alligator 10 · Amsterdam 10 · anchor 10</td><td>Aaron 10 · aardvark 10 · Athens 10 · apple 10</td><td>— · cobra 10 · Cairo 10 · —</td><td class="pts">100</td></tr>
+        <tr><td><b>B</b></td><td>Ben 10 · bat 5 · Berlin 10 · ball 10</td><td>Bill 10 · bat 5 · Boston 10 · bike 10</td><td>— · — · — · —</td><td class="pts">70</td></tr>
+        <tr><td><b>C</b></td><td>Carlos 10 · cat 5 · Cairo 10 · clock 10</td><td>Carl 10 · coyote 10 · Copenhagen 10 · computer 10</td><td>Cal 10 · cat 5 · Caracas 10 · camera 10</td><td class="pts">110</td></tr>
+        <tr class="dcell"><td><b>D</b></td><td>Dana 10 · deer 10 · Delhi 10 · desk 10 <span class="badge gr">+3</span></td><td>Dylan 10 · dachshund 10 · — · dolphin 0 <span class="badge disp">DISPUTED·upheld −3</span></td><td>Dee 10 · dragon 10 · Dover 10 · doll 10</td><td class="pts">100</td></tr>
+        <tr style="border-color:var(--warn)"><td><b style="color:var(--warn)">E</b></td><td><span class="hiddenword">Echo · eagle · Egypt · eraser (yours)</span></td><td><span class="hiddenword" style="border-style:solid;border-color:var(--accent)">Benny · elephant · Edinburgh · envelope <span class="chip" style="font-size:9px">you grade</span></span> <button class="disp">dispute ▾</button></td><td><span class="hiddenword">hidden</span> <button class="disp">dispute ▾</button></td><td class="pts">—</td></tr>
+        <tr><td><b>F</b></td><td colspan="3"><span class="blank">upcoming — picker not yet chosen</span></td><td class="pts">—</td></tr>
+        <tr><td><b>G…Z</b></td><td colspan="3"><span class="blank">20 letters remaining (each used exactly once)</span></td><td class="pts">—</td></tr>
+      </tbody>
+    </table>
+    <p class="hint">"dispute ▾" opens a mini-picker (which category of that player) — you don't see the word until the dispute is raised, then it appears in the cell for everyone. Bob's E row is visible to you because you are his marker; Carol's is not.</p>
+  </section>
+
+  <!-- ============ VARIANT C : PLAY PANEL + ALPHABET BOARD ============ -->
+  <section class="variant">
+    <h2>Variant C — Play Panel + Alphabet Board</h2>
+    <p class="note">Left panel is phase-driven (what you can do right now); right side is the whole-game scoreboard. Scales to 8 players by stacking player rows.</p>
+    <div class="topbar">
+      <span class="chip">round <b>5 / 26</b></span><span class="chip">letter <b style="color:var(--warn)">E</b></span><span class="chip">picker <b>Bob</b> (plays too)</span><span class="chip">host <b>Alice (you)</b></span><span class="chip">phase <b style="color:var(--warn)">GRADING</b></span>
+    </div>
+    <div class="side">
+      <div class="panel">
+        <h4>Now — your moves (Alice)</h4>
+        <ul class="tight">
+          <li>Your E answers are in: <b>Echo · eagle · Egypt · eraser</b> (others can't see them yet)</li>
+          <li>You are grading <b>Bob</b>'s row — his E answers: <b>Benny · elephant · Edinburgh · envelope</b> (validator: all four valid ✓)</li>
+          <li>You may <b>dispute once</b> this round: pick a player + category below</li>
+        </ul>
+        <div class="callouts">
+          <button class="disp">Bob · NAME</button><button class="disp">Bob · ANIMAL</button><button class="disp">Bob · PLACE</button><button class="disp">Bob · THING</button>
+          <button class="disp">Carol · NAME</button><button class="disp">Carol · ANIMAL</button><button class="disp">Carol · PLACE</button><button class="disp">Carol · THING</button>
+        </div>
+        <p class="hint">Blind disputes — the word is revealed publicly only when raised. First-come per word; one per player per round.</p>
+      </div>
+      <div class="panel">
+        <h4>Grading watch</h4>
+        <ul class="tight">
+          <li><b>Alice</b> is grading Bob's row <span class="chip">sees 4 words + private suggestions</span></li>
+          <li><b>Bob</b> is grading Carol's row <span class="chip">sees 4 words + private suggestions</span></li>
+          <li><b>Carol</b> is grading Alice's row <span class="chip">sees 4 words + private suggestions</span></li>
+        </ul>
+        <button class="hostbtn">Force-end grading (host: you) — ungraded rows fall back to validator</button>
+      </div>
+      <div class="panel">
+        <h4>Scoreboard — letters &amp; totals</h4>
+        <div class="letters">
+          <span class="lt done">A</span><span class="lt done">B</span><span class="lt done">C</span><span class="lt done">D</span><span class="lt live">E</span><span class="lt">F</span><span class="lt">G</span><span class="lt">H</span><span class="lt">I</span><span class="lt">J</span><span class="lt">K</span><span class="lt">L</span><span class="lt">M</span><span class="lt">N</span><span class="lt">O</span><span class="lt">P</span><span class="lt">Q</span><span class="lt">R</span><span class="lt">S</span><span class="lt">T</span><span class="lt">U</span><span class="lt">V</span><span class="lt">W</span><span class="lt">X</span><span class="lt">Y</span><span class="lt">Z</span>
+        </div>
+        <table class="ledger">
+          <thead><tr><th>Player</th><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th><th>Total</th></tr></thead>
+          <tbody>
+            <tr><td><b>Alice</b></td><td class="pts">40</td><td class="pts">35</td><td class="pts">35</td><td class="pts ok">43</td><td class="pts">—</td><td class="pts"><b>113</b></td></tr>
+            <tr><td><b>Bob</b></td><td class="pts">40</td><td class="pts">35</td><td class="pts">40</td><td class="pts bad">17</td><td class="pts">—</td><td class="pts"><b>132</b></td></tr>
+            <tr><td><b>Carol</b></td><td class="pts">20</td><td class="pts">0</td><td class="pts">35</td><td class="pts">40</td><td class="pts">—</td><td class="pts"><b>95</b></td></tr>
+          </tbody>
+        </table>
+        <p class="hint">Per-letter points expand on click into the 4-category ledger (Variant A rows). Disputed cells stay marked in red forever.</p>
+      </div>
+    </div>
+  </section>
+
+  <p class="lede" style="margin-top:24px">Mock state used everywhere: A–D fully scored; D contains the dispute demo (Alice blindly disputed Bob's THING cell → revealed "dolphin" → validator upheld → Bob −3, Alice +3). Shared-word demo: both Alice and Carol typed "cat" as their C animal → 5 each. Blank demo: Carol left NAME and THING empty in A, everything empty in B. Totals: Alice 40+35+35+43 = <b>113</b>; Bob 40+35+40+17 = <b>132</b>; Carol 20+0+35+40 = <b>95</b>. E (pending): Alice Echo/eagle/Egypt/eraser · Bob Benny/elephant/Edinburgh/envelope · Carol —/eel/Essex/eraser — when scored, Alice's and Carol's "eraser" share 5 pts each. Bob's E row is shown in Alice's marker view in every variant.</p>
+</main>
+</body>
+</html>

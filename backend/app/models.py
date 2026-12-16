@@ -34,8 +34,11 @@ class Round(Base):
 
     status: picking -> submitting -> grading -> scored (or ended if the Host
     stops the game mid-round). grader_map holds the per-round random
-    derangement (submitter player id -> marker player id, as strings) so a
-    backend restart can resume grading.
+    derangement (submitter player id -> marker player id, as strings): each
+    Marker grades their target's whole row (all 4 categories). There is no
+    grading deadline — grading waits for every Marker, and the Host can
+    force-end it (ungraded rows then fall back to the validator). The map is
+    stored so a backend restart can resume grading.
     """
     __tablename__ = "rounds"
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -46,31 +49,35 @@ class Round(Base):
     status = Column(String, default="picking", nullable=False)
     grader_map = Column(JSON)  # submitter player id (str) -> marker player id (str)
     countdown_end_at = Column(DateTime(timezone=True))  # set when the first Answer arrives
-    grading_deadline = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     scored_at = Column(DateTime(timezone=True))
 
 class Answer(Base):
-    """A Player's submission in a Round — one per player per round.
+    """A Player's submission in a Round — one per player per CATEGORY (rules
+    v2): name, animal, place, thing. A blank cell is simply an absent row.
 
     text is uncapped (issue #5: no max-length rule); it is NOT corpus-checked
-    on submission — validity comes from the peer Marker, and the validator
-    only arbitrates Disputes at scoring time.
+    on submission (only the letter must match) — validity comes from the peer
+    Marker grading the player's row, and the validator arbitrates Disputes at
+    scoring time (NAME: letter-match only; others: the category corpus).
     """
     __tablename__ = "answers"
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     round_id = Column(UUID(as_uuid=True), ForeignKey("rounds.id", ondelete="CASCADE"), nullable=False)
     player_id = Column(UUID(as_uuid=True), ForeignKey("players.id"), nullable=False)
+    category = Column(String(8), nullable=False)  # name | animal | place | thing
     text = Column(String, nullable=False)
     submitted_at = Column(DateTime(timezone=True), server_default=func.now())
-    __table_args__ = (UniqueConstraint("round_id", "player_id", name="uq_answer_round_player"),)
+    __table_args__ = (UniqueConstraint("round_id", "player_id", "category", name="uq_answer_round_player_category"),)
 
 class Grade(Base):
     """A Marker's verdict on one Answer.
 
-    An absent row means ungraded: the Marker's own answer (derangement
-    excludes self-grading; defaults valid unless disputed) or a missed
-    grading deadline (validator suggestion decides).
+    An absent row means ungraded: the Marker never submitted (there is no
+    grading timer — grading waits; the Host's force-end then scores ungraded
+    rows via the validator suggestion). The derangement guarantees every row
+    has a peer Marker, so a graded player's own answers are always graded by
+    someone else.
     """
     __tablename__ = "grades"
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -80,9 +87,12 @@ class Grade(Base):
     graded_at = Column(DateTime(timezone=True), server_default=func.now())
 
 class Dispute(Base):
-    """A flag that an Answer fails Validation.
+    """A blind flag that an Answer fails Validation (rules v2).
 
-    Open only while the Round is active; arbitrated by the validator at
+    Raised only during the grading phase, targeting (player, category); the
+    raise reveals the word publicly. Limits: ONE dispute per answer per round
+    (first come wins — the DB unique constraint is the race arbiter) and one
+    per player per round (app-level check). Arbitrated by the validator at
     scoring (final authority, overriding the Marker). Every resolved dispute
     transfers 3 points from the losing side to the winning side — outcome is
     derived at scoring, not stored here.
@@ -92,4 +102,4 @@ class Dispute(Base):
     answer_id = Column(UUID(as_uuid=True), ForeignKey("answers.id", ondelete="CASCADE"), nullable=False)
     disputer_player_id = Column(UUID(as_uuid=True), ForeignKey("players.id"), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-    __table_args__ = (UniqueConstraint("answer_id", "disputer_player_id", name="uq_dispute_answer_disputer"),)
+    __table_args__ = (UniqueConstraint("answer_id", name="uq_dispute_answer"),)

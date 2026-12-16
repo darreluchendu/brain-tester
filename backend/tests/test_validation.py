@@ -52,6 +52,30 @@ def test_plural_fallback_never_overstrips():
     assert not v.validate("bu", "b")
 
 
+def test_validate_in_category_name_is_letter_only():
+    assert v.validate_in_category("Dylan", "d", "name")
+    assert v.validate_in_category("zzxqq", "z", "name")  # no corpus for names
+    assert not v.validate_in_category("dog", "c", "name")  # still letter-checked
+    assert not v.validate_in_category("", "d", "name")
+
+
+def test_validate_in_category_is_scoped():
+    assert v.validate_in_category("dog", "d", "animal")
+    # corpora overlap where the broad seeds do (animals ARE physical entities),
+    # but a place is neither an animal nor a thing, and pizza is no animal
+    assert not v.validate_in_category("London", "l", "animal")
+    assert not v.validate_in_category("London", "l", "thing")
+    assert v.validate_in_category("London", "l", "place")
+    assert v.validate_in_category("pizza", "p", "thing")
+    assert not v.validate_in_category("pizza", "p", "animal")
+
+
+def test_validate_in_category_plural_fallback():
+    assert v.validate_in_category("DOGS", "d", "animal")
+    assert v.validate_in_category("mice", "m", "animal")
+    assert not v.validate_in_category("DOGS", "d", "place")
+
+
 def test_override_hook_loads():
     # overrides.txt ships as an empty (comment-only) hook; loader tolerates it
     assert isinstance(v.OVERRIDES, frozenset)

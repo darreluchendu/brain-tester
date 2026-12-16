@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My understanding of the game — check me</title>
+<style>
+  :root{ --bg:#0f1117; --panel:#171a23; --panel2:#1d212c; --line:#2a3040; --fg:#e8ebf2; --muted:#8b93a7; --accent:#5b8cff; --warn:#f5b942; --good:#3ecf8e; }
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 "Segoe UI",system-ui,sans-serif}
+  main{max-width:900px;margin:0 auto;padding:28px 20px 90px}
+  h1{font-size:22px;margin:0 0 6px}
+  .lede{color:var(--muted)}
+  .rule{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-top:12px}
+  .rule h3{margin:0 0 6px;font-size:15px}
+  .rid{display:inline-block;background:var(--panel2);border:1px solid var(--line);border-radius:99px;padding:1px 9px;font-size:11px;font-weight:700;margin-right:8px;color:var(--accent)}
+  .src{font-size:12px;color:var(--warn);margin:6px 0 0}
+  .ex{background:var(--panel2);border-left:3px solid var(--line);border-radius:8px;padding:8px 12px;margin-top:8px;font-size:13px;color:var(--muted)}
+  .open{border-color:var(--warn)}
+  .flag{font-size:11px;color:var(--warn);border:1px solid var(--warn);border-radius:99px;padding:1px 8px;margin-left:6px}
+</style>
+</head>
+<body>
+<main>
+  <h1>My understanding of the game — numbered claims</h1>
+  <p class="lede">One card per rule. Each card is mirrored in the feedback deck below (same numbers): mark each <b>correct</b> or <b>wrong</b>, and add a note where it's wrong. Sources tell you where each claim came from — if I misread a source or over-assumed, the note is the place to say what the rule actually is.</p>
+
+  <div class="rule"><h3><span class="rid">R1</span>Players &amp; lobby</h3>
+    Anonymous players — no accounts, no login. A session needs <b>2+ players</b> to start. The <b>host</b> is the earliest player to join. If the host disconnects, the host role <b>migrates to the earliest-joined still-connected player</b>.
+    <p class="src">Source: grill session lifecycle (#4) + game.py MIN_PLAYERS_TO_START=2 / host migration.</p>
+    <div class="ex">Example: Alice hosts, Bob joins. Alice closes her tab → Bob becomes host immediately.</div>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R2</span>Letters &amp; rounds</h3>
+    Each letter <b>A–Z is used exactly once</b> per game, rounds follow the order A→Z. After all 26 letters are exhausted the game <b>auto-ends</b>; the host may also <b>end the game early at any time</b>. In every round, <b>one Picker chooses that round's letter</b> — and the picker <b>also plays</b> (submits an answer like everyone else). The picker <b>rotates between players</b>: Alice → Bob → Carol → Alice…
+    <p class="src">Source: standing decisions on the map + CONTEXT.md + game.py next_picker().</p>
+    <div class="ex">Example: round 1 letter A picked by Alice, round 2 letter B picked by Bob, round 3 letter C by Carol…</div>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R3</span>Countdown</h3>
+    The submission countdown (<b>default 30s</b>) <b>starts at the FIRST submission</b> of a round — not when the round opens. The host may <b>change the countdown only before the first submission</b> (5–300s). If <b>nobody submits</b>, the round simply waits forever — no timer, no auto-skip.
+    <p class="src">Source: grill #4 + set_countdown/submit handlers in socket.py.</p>
+    <div class="ex">Example: countdown 30s; Bob submits "bear" at T+12 → everyone gets 30 more seconds from T+12.</div>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R4</span>Answers</h3>
+    Each player submits <b>at most one answer per round</b>. The only requirements: it <b>starts with the round's letter</b>. Submissions are <b>not corpus-checked at submit time</b> — you can type garbage; whether it's a real animal/place/thing is decided later in grading/disputes.
+    <p class="src">Source: grill #5 (answer matching) + submit_answer handler.</p>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R5</span>Grading (the markers)</h3>
+    When submissions close, <b>every answer is graded by a different peer</b> — the "derangement": nobody grades their own answer, everyone's gets a distinct peer marker. Markers get a <b>60-second grading window</b> and each sees the <b>validator's suggestion privately</b> (only for their assigned answer — never leaked to the room).
+    <p class="src">Source: grill #3 marker mechanic + _broadcast_grading private split.</p>
+    <div class="ex">Example: 2 players → each grades the other's answer. 3 players → A grades B, B grades C, C grades A.</div>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R6</span>Validity authority</h3>
+    The <b>marker's ✓/✗ is the final word</b> on validity — <b>unless the answer is disputed</b>, in which case the validator decides and overrides the marker. Answers with <b>no assigned marker</b> (edge case: not enough peers) or a <b>missed grading deadline</b> fall back to the validator's suggestion (valid iff the word is in the corpus).
+    <p class="src">Source: grill #3 + your wording "nobody marks it and it can be disputed, validator can recommend an answer".</p>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R7</span>Disputes</h3>
+    <b>Any player except the submitter</b> may dispute an answer — <b>only while the round is still in "submitting"</b> (before grading starts). <b>One dispute per player per answer</b>. At scoring, the validator arbitrates disputed answers with <b>final authority</b>; marker opinion is overridden.
+    <p class="src">Source: grill #3 (dispute window) + record_dispute guards.</p>
+    <div class="ex">Example: Bob submits "aardvarkz". Alice disputes it while the countdown is running. Grading then happens; validator says invalid → marker's "valid" is overridden.</div>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R8</span>Dispute stakes</h3>
+    <b>Every resolved dispute moves 3 points loser→winner, always</b> — upheld dispute: the submitter pays the disputer; rejected dispute: the disputer pays the submitter. <b>Totals can go negative.</b>
+    <p class="src">Source: grill #3 ("every resolved dispute transfers 3") + DISPUTE_TRANSFER=3 in game.py.</p>
+    <div class="ex">Example: Alice disputes Bob's "aardvarkz" → upheld → Bob −3, Alice +3. Same amount if Bob won the dispute.</div>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R9</span>Scoring</h3>
+    Among <b>valid</b> answers only: a word <b>unique</b> in the round scores <b>10</b>; a word <b>shared</b> by 2+ players scores <b>5 each</b>; invalid answers score <b>0</b>. "Same" is decided after normalization (lowercase, accent-folding, hyphen handling) — so "aardvark" vs "Aardvark" count as shared.
+    <p class="src">Source: standing decisions + compute_round_scores in game.py.</p>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R10</span>End &amp; winner</h3>
+    The game ends when all 26 letters are exhausted or the host ends it early. <b>Winner = highest total</b>; a tie goes to the <b>earliest-joined</b> player. Host can also restart the session (scores reset, letters reset, players kept).
+    <p class="src">Source: grill #4 (restart) + winner()/game_ended in socket.py.</p>
+  </div>
+
+  <div class="rule"><h3><span class="rid">R11</span>Persistence &amp; resume</h3>
+    All state lives in <b>Postgres</b>. If the backend restarts or a player rejoins later, the session resumes: totals, rounds-in-progress, grading tasks and disputes are all recovered from the DB (in-progress timers re-created on join).
+    <p class="src">Source: grill #4 (persistence decision) + _lazy_advance in socket.py.</p>
+  </div>
+
+  <div class="rule open"><h3><span class="rid">R12</span>Categories — OPEN, flag it if wrong<span class="flag">assumption</span></h3>
+    As implemented, an answer is <b>one word with NO animal/place/thing category</b>. The corpus check uses the union of three wordlists (animals + places + objects), so a place word typed under any round is valid. <b>The grid mockups I showed add category columns — that is a proposed design, not current behavior</b> — it would mean each answer is filed under one of the three lists and the validator checks that specific list.
+    <p class="src">Source: current code (no category field) + your prototype request (animal/place/thing columns).</p>
+    <div class="ex">If categories become real: Bob types "dolphin" in the THING cell → validator says "dolphin is an animal, not a thing" → dispute has precise semantics.</div>
+  </div>
+</main>
+</body>
+</html>
