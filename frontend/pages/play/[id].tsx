@@ -77,7 +77,12 @@ type CellView = {
   answer_id?: string;    // set when an in-row Dispute button is allowed
 };
 type RowView = { player: PlayerInfo; cells: Record<Category, CellView>; roundPts: number | null; delta?: number };
-type LetterGroup = { letter: string; live: boolean; rows: RowView[] };
+type LetterGroup = {
+  letter: string;
+  live: boolean;
+  rows: RowView[];
+  transfers?: { winner: string; loser: string; points: number }[];
+};
 
 export default function Play() {
   const router = useRouter();
@@ -107,8 +112,29 @@ export default function Play() {
   const [waitingForPlayers, setWaitingForPlayers] = useState(false);
   const [history, setHistory] = useState<Record<string, HistoryEntry>>({});
   const [seenLetters, setSeenLetters] = useState<string[]>([]);
+  const [openLetters, setOpenLetters] = useState<Set<string>>(new Set()); // user-expanded history letters
+  const [closedLetters, setClosedLetters] = useState<Set<string>>(new Set()); // user-collapsed live/just-scored letters
+  const [lastScored, setLastScored] = useState<string | null>(null);
   const disputeInfoRef = useRef<Record<string, { category: Category; text: string; disputer_name: string }>>({});
   const subsRef = useRef<Submission[]>([]);
+
+  // Accordion: history letters stay collapsed until opened; the live round and
+  // the just-scored one start expanded so results are always visible.
+  const toggleLetter = (letter: string, defaultOpen: boolean) => {
+    if (defaultOpen) {
+      setClosedLetters((prev) => {
+        const next = new Set(prev);
+        next.has(letter) ? next.delete(letter) : next.add(letter);
+        return next;
+      });
+    } else {
+      setOpenLetters((prev) => {
+        const next = new Set(prev);
+        next.has(letter) ? next.delete(letter) : next.add(letter);
+        return next;
+      });
+    }
+  };
 
   useEffect(() => {
     if (!id) return;
@@ -152,7 +178,9 @@ export default function Play() {
       }
       if (s.history) {
         setHistory(Object.fromEntries(s.history.map((h) => [h.letter, { results: h.results, transfers: h.transfers, disputed: [] }])));
+        for (const h of s.history) seeLetter(h.letter);
       }
+      if (s.settled?.letter) setLastScored(s.settled.letter);
       if (!s.round || s.round.status !== 'grading') {
         // grading_task is re-broadcast on resume, so only drop the marker
         // panel when we know grading is NOT open (avoids racing the re-broadcast)
@@ -237,6 +265,7 @@ export default function Play() {
         }))
         .filter((x) => x.player_id);
       setHistory((prev) => ({ ...prev, [d.letter]: { results: d.results, transfers: d.transfers, disputed } }));
+      setLastScored(d.letter);
       seeLetter(d.letter);
       disputeInfoRef.current = {};
       setSnapshot((prev) => (prev ? { ...prev, totals: d.totals, round: prev.round ? { ...prev.round, status: 'scored' } : prev.round } : prev));
@@ -314,7 +343,13 @@ export default function Play() {
         }
         return { player: p, cells, roundPts: sum + delta, delta: delta !== 0 ? delta : undefined };
       });
-      groups.push({ letter, live: false, rows });
+      const nameOf = (pid: string) => players.find((p) => p.id === pid)?.name ?? '?';
+      groups.push({
+        letter,
+        live: false,
+        rows,
+        transfers: h.transfers.map((t) => ({ winner: nameOf(t.winner_id), loser: nameOf(t.loser_id), points: t.points })),
+      });
     }
 
     if (r && r.letter && r.status !== 'scored') {
@@ -596,12 +631,44 @@ export default function Play() {
                       </Table.Row>
                     </Table.Header>
                     <Table.Body>
-                      {ledger.map((g) =>
-                        g.rows.map((row, i) => (
+                      {ledger.map((g) => {
+                        const defaultOpen = g.live || g.letter === lastScored;
+                        const expanded = defaultOpen ? !closedLetters.has(g.letter) : openLetters.has(g.letter);
+                        if (!expanded) {
+                          const top = g.rows.reduce(
+                            (a, b) => (b.roundPts !== null && (a.roundPts === null || b.roundPts > a.roundPts) ? b : a),
+                            g.rows[0],
+                          );
+                          return (
+                            <Table.Row key={`${g.letter}:summary`}>
+                              <Table.RowHeaderCell>
+                                <Button size="1" variant="ghost" onClick={() => toggleLetter(g.letter, defaultOpen)}>
+                                  <span className="ledger-letter">{g.letter}</span> ▸
+                                </Button>
+                              </Table.RowHeaderCell>
+                              <Table.Cell colSpan={2 + CATEGORIES.length + 1}>
+                                <Flex gap="3" wrap="wrap" align="center">
+                                  <Text size="2" weight="medium">
+                                    top: {top.player.name} — {top.roundPts === null ? '…' : top.roundPts} pts
+                                  </Text>
+                                  {g.transfers?.map((t, i) => (
+                                    <Text key={i} size="1" color="gray">
+                                      {t.points} pts {t.winner} ← {t.loser}
+                                    </Text>
+                                  ))}
+                                  <Text size="1" color="gray" style={{ fontStyle: 'italic' }}>click to expand</Text>
+                                </Flex>
+                              </Table.Cell>
+                            </Table.Row>
+                          );
+                        }
+                        return g.rows.map((row, i) => (
                           <Table.Row key={`${g.letter}:${row.player.id}`} className={g.live ? 'ledger-live' : undefined}>
                             {i === 0 && (
                               <Table.RowHeaderCell rowSpan={g.rows.length} className={g.live ? 'live-letter' : undefined} style={{ verticalAlign: 'top' }}>
-                                <span className="ledger-letter">{g.letter}</span>
+                                <Button size="1" variant="ghost" onClick={() => toggleLetter(g.letter, defaultOpen)}>
+                                  <span className="ledger-letter">{g.letter}</span> ▾
+                                </Button>
                                 {g.live && <span className="live-tag">live</span>}
                               </Table.RowHeaderCell>
                             )}
@@ -630,8 +697,8 @@ export default function Play() {
                               )}
                             </Table.Cell>
                           </Table.Row>
-                        ))
-                      )}
+                        ));
+                      })}
                     </Table.Body>
                   </Table.Root>
                 </div>
