@@ -4,7 +4,7 @@ import { useRouter } from 'next/router';
 import { Heading, Card, Container, TextField, Button, Text, Callout, Flex } from '@radix-ui/themes';
 import { ArrowRightIcon, PlusIcon } from '@radix-ui/react-icons';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+import { API_BASE } from '../lib/config';
 
 // Lobby: create a session (you become Host) or join one by code.
 // Both paths land on /play/<code>?name=<display name> — the live game room
