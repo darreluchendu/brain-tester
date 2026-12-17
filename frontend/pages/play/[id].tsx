@@ -1000,6 +1000,7 @@ export default function Play() {
                               {CATEGORIES.map((c) => (
                                 <Table.ColumnHeaderCell key={c.key}>{c.label}</Table.ColumnHeaderCell>
                               ))}
+                              <Table.ColumnHeaderCell>Total</Table.ColumnHeaderCell>
                             </Table.Row>
                           </Table.Header>
                           <Table.Body>
@@ -1023,6 +1024,11 @@ export default function Play() {
                                     </Table.Cell>
                                   );
                                 })}
+                                <Table.Cell>
+                                  <Text size="1" weight="bold">
+                                    {CATEGORIES.reduce((sum, c) => sum + (r.results.find((x) => x.player_id === p.id && x.category === c.key)?.points ?? 0), 0)}
+                                  </Text>
+                                </Table.Cell>
                               </Table.Row>
                             ))}
                           </Table.Body>
