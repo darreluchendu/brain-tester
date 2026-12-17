@@ -101,6 +101,7 @@ export default function Play() {
   const [gradingTask, setGradingTask] = useState<GraderRow[] | null>(null);
   const [myGrades, setMyGrades] = useState<Record<string, boolean>>({});
   const [submittedRows, setSubmittedRows] = useState<string[]>([]); // row player_ids whose grades I sent
+  const [focusPlayer, setFocusPlayer] = useState<string | null>(null); // grading card highlighted after a chip click
   const [gradeProgress, setGradeProgress] = useState<{ graded: number; total: number } | null>(null);
   const [revealed, setRevealed] = useState<Record<string, Reveal>>({}); // answer_id -> disputed word reveal
   const [sbOpen, setSbOpen] = useState(false);
@@ -117,6 +118,17 @@ export default function Play() {
   const [lastScored, setLastScored] = useState<string | null>(null);
   const disputeInfoRef = useRef<Record<string, { category: Category; text: string; disputer_name: string }>>({});
   const subsRef = useRef<Submission[]>([]);
+
+  // Chip clicks anchor the grading card to its row: scroll to my card (or the
+  // ledger row when I don't grade it) and flash an outline for a moment.
+  const focusCard = (playerId: string) => {
+    setFocusPlayer(playerId);
+    const el =
+      document.getElementById(`grade-card-${playerId}`) ??
+      document.getElementById(`ledger-row-${(snapshot?.round?.letter ?? '').toLowerCase()}:${playerId}`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => setFocusPlayer(null), 1600);
+  };
 
   // Accordion: history letters stay collapsed until opened; the live round and
   // the just-scored one start expanded so results are always visible.
@@ -433,8 +445,8 @@ export default function Play() {
         <Text size="1" weight="bold" color={c.points > 0 ? 'green' : 'tomato'}>{c.points}</Text>
       );
     }
-    if (c.pending) return <Text size="2" color="gray" style={{ opacity: 0.5 }}>—</Text>;
-    return <Text size="2" color="gray" style={{ fontStyle: 'italic', opacity: 0.6 }}>—</Text>;
+    if (c.pending) return <Text size="2" color="gray">—</Text>;
+    return <Text size="2" color="gray" style={{ fontStyle: 'italic' }}>—</Text>;
   };
 
   const hint = (() => {
@@ -607,8 +619,15 @@ export default function Play() {
                     {callouts.map((c, i) => (
                       <Text as="span" key={`${c.target_player_id}:${c.grader_id}`} size="1">
                         {i > 0 ? ' · ' : ''}
-                        {c.grader_name ?? 'validator'} grades {c.target_name}&apos;s row
-                        {c.target_player_id === me ? <Text as="span" weight="bold" color="indigo"> (you)</Text> : null}
+                        <Button
+                          size="1"
+                          variant="ghost"
+                          style={{ textDecoration: 'underline' }}
+                          title={c.grader_id === me ? 'jump to your grading card' : 'jump to their ledger row'}
+                          onClick={() => focusCard(c.target_player_id)}>
+                          {c.grader_name ?? 'validator'} grades {c.target_name}&apos;s row
+                          {c.target_player_id === me ? <Text as="span" weight="bold" color="indigo"> (you)</Text> : null}
+                        </Button>
                       </Text>
                     ))}
                     </Callout.Text>
@@ -618,7 +637,7 @@ export default function Play() {
 
               {/* the ledger: one row per player per letter */}
               {ledger.length > 0 ? (
-                <div style={{ overflowX: 'auto', marginBottom: '16px' }}>
+                <div className="ledger-scroll" style={{ overflowX: 'auto', marginBottom: '16px' }}>
                   <Table.Root variant="surface" size="1">
                     <Table.Header>
                       <Table.Row>
@@ -663,7 +682,10 @@ export default function Play() {
                           );
                         }
                         return g.rows.map((row, i) => (
-                          <Table.Row key={`${g.letter}:${row.player.id}`} className={g.live ? 'ledger-live' : undefined}>
+                          <Table.Row
+                            key={`${g.letter}:${row.player.id}`}
+                            id={`ledger-row-${g.letter}:${row.player.id}`}
+                            className={g.live ? 'ledger-live' : undefined}>
                             {i === 0 && (
                               <Table.RowHeaderCell rowSpan={g.rows.length} className={g.live ? 'live-letter' : undefined} style={{ verticalAlign: 'top' }}>
                                 <Button size="1" variant="ghost" onClick={() => toggleLetter(g.letter, defaultOpen)}>
@@ -809,11 +831,24 @@ export default function Play() {
                           </Heading>
                           {gradingTask.map((row) => {
                             const done = submittedRows.includes(row.player_id);
-                            const allDecided = row.answers.every((a) => myGrades[a.answer_id] !== undefined);
+                            const decided = row.answers.filter((a) => myGrades[a.answer_id] !== undefined).length;
+                            const allDecided = decided === row.answers.length;
                             return (
-                              <Card key={row.player_id} size="2" style={{ marginBottom: '12px' }}>
+                              <div key={row.player_id} id={`grade-card-${row.player_id}`}>
+                              <Card size="2" style={{
+                                marginBottom: '12px',
+                                outline: focusPlayer === row.player_id ? '2px solid #8e4ec6' : undefined,
+                                outlineOffset: '2px',
+                              }}>
                                 <Flex justify="between" align="center" style={{ marginBottom: '8px' }}>
-                                  <Text weight="bold">{row.player_name}&apos;s row</Text>
+                                  <Flex gap="2" align="center">
+                                    <Text weight="bold">{row.player_name}&apos;s row</Text>
+                                    {!done && (
+                                      <Text size="1" color={allDecided ? 'green' : 'gray'}>
+                                        {decided}/{row.answers.length} cells decided
+                                      </Text>
+                                    )}
+                                  </Flex>
                                   {done && <Badge color="grass" variant="soft" size="1"><CheckIcon /> grades sent</Badge>}
                                 </Flex>
                                 <Flex direction="column" gap="2" style={{ marginBottom: '8px' }}>
@@ -853,10 +888,11 @@ export default function Play() {
                                       socketRef.current?.emit('grade_row', { grades });
                                       setSubmittedRows((prev) => [...prev, row.player_id]);
                                     }}>
-                                    {allDecided ? 'Send row grades' : 'Decide every cell first'}
+                                    {allDecided ? 'Send row grades' : `Decide every cell first — ${decided}/${row.answers.length}`}
                                   </Button>
                                 )}
                               </Card>
+                              </div>
                             );
                           })}
                         </div>
@@ -972,7 +1008,7 @@ export default function Play() {
                                 <Table.Cell>{p.name}</Table.Cell>
                                 {CATEGORIES.map((c) => {
                                   const res = r.results.find((x) => x.player_id === p.id && x.category === c.key);
-                                  if (!res) return <Table.Cell key={c.key}><Text size="1" color="gray" style={{ opacity: 0.6 }}>—</Text></Table.Cell>;
+                                  if (!res) return <Table.Cell key={c.key}><Text size="1" color="gray">—</Text></Table.Cell>;
                                   return (
                                     <Table.Cell key={c.key}>
                                       <Flex gap="1" align="center" wrap="wrap">

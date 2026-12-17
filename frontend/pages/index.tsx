@@ -94,6 +94,10 @@ export default function Home() {
             </Button>
           </Flex>
 
+          <Text size="1" color="gray" align="center" style={{ display: 'block', marginTop: '-10px', marginBottom: '12px' }}>
+            Create hosts a new session and gives you its code to share; Join enters an existing code.
+          </Text>
+
           <Text size="1" color="gray" align="center" style={{ display: 'block' }}>
             Sessions need 2+ players. The Host starts each round and can end the game;
             letters rotate A–Z with no repeats.

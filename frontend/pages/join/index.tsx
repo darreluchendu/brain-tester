@@ -1,17 +1,37 @@
 import { useState } from 'react';
 import Head from 'next/head';
 import { useRouter } from 'next/router';
-import { Heading, Card, Container, TextField, Button, Text } from '@radix-ui/themes';
+import { Heading, Card, Container, TextField, Button, Text, Callout } from '@radix-ui/themes';
 import { ArrowRightIcon } from '@radix-ui/react-icons';
 
 export default function JoinGame() {
   const router = useRouter();
   const [gameId, setGameId] = useState('');
   const [playerName, setPlayerName] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
 
-  const handleJoinGame = () => {
-    if (!gameId.trim() || !playerName.trim()) return;
-    router.push(`/play/${encodeURIComponent(gameId.trim())}?name=${encodeURIComponent(playerName.trim())}`);
+  const handleJoinGame = async () => {
+    if (!gameId.trim() || !playerName.trim() || checking) return;
+    setChecking(true);
+    setError(null);
+    try {
+      // Validate before navigating: a bad code used to only fail on /play.
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/sessions/${encodeURIComponent(gameId.trim())}`);
+      if (res.status === 404) {
+        setError(`No session with code "${gameId.trim()}" — check the code and try again.`);
+        return;
+      }
+      if (!res.ok) {
+        setError('Could not verify the session — is the backend running?');
+        return;
+      }
+      router.push(`/play/${encodeURIComponent(gameId.trim())}?name=${encodeURIComponent(playerName.trim())}`);
+    } catch {
+      setError('Could not reach the game server — is the backend running?');
+    } finally {
+      setChecking(false);
+    }
   };
 
   return (
@@ -30,6 +50,11 @@ export default function JoinGame() {
         </Text>
 
         <Card size="3" style={{ maxWidth: '26rem', margin: '0 auto' }}>
+          {error && (
+            <Callout.Root color="tomato" size="2" style={{ marginBottom: '16px' }}>
+              <Callout.Text>{error}</Callout.Text>
+            </Callout.Root>
+          )}
           <div style={{ marginBottom: '16px' }}>
             <Text as="label" size="2" weight="bold" htmlFor="gameId" style={{ display: 'block', marginBottom: '6px' }}>
               Game ID
@@ -59,12 +84,13 @@ export default function JoinGame() {
 
           <Button
             onClick={handleJoinGame}
+            disabled={!gameId.trim() || !playerName.trim() || checking}
             color="grass"
             size="3"
             radius="full"
             style={{ width: '100%' }}
           >
-            Join Game <ArrowRightIcon />
+            {checking ? 'Checking…' : 'Join Game'} <ArrowRightIcon />
           </Button>
         </Card>
       </Container>

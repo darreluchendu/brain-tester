@@ -98,3 +98,34 @@ body {
   padding: 24px 32px;
   text-align: center;
 }
+/* Ledger on narrow screens: horizontal scroll with pinned Letter + Player columns.
+   Player is always the first <td> (the Letter cell is a rowSpan <th>). */
+.ledger-scroll th:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 3.8rem;
+  min-width: 3.8rem;
+  background-color: var(--gray-2);
+}
+
+.ledger-scroll tbody td:nth-child(1) {
+  position: sticky;
+  left: 3.8rem;
+  z-index: 1;
+  background-color: var(--gray-2);
+  box-shadow: 1px 0 0 var(--gray-5);
+}
+
+/* Radix Table.Root ships its own ScrollArea viewport (overflow hidden), which
+   clips the ledger instead of letting .ledger-scroll scroll. Let it show. */
+.ledger-scroll [class*="rt-ScrollAreaRoot"],
+.ledger-scroll [class*="rt-ScrollAreaViewport"],
+.ledger-scroll [class*="rt-TableRoot"] {
+  overflow: visible !important;
+}
+
+.ledger-scroll [class*="rt-TableRoot"] {
+  width: max-content !important;
+  min-width: 100% !important;
+}
