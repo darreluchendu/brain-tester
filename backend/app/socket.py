@@ -319,7 +319,12 @@ async def _score_and_continue(db, session, rnd):
     # Per-client: a player's own words stay visible; everyone else's results
     # ride with text stripped (issue #17 — full reveal lives behind Details).
     base = {**payload, "letter": rnd.letter}
+    # _player_sids is process-global (every session); score results must only
+    # reach this session's players or concurrent games leak and corrupt state.
+    member_ids = {str(p.id) for p in db.query(models.Player).filter(models.Player.session_id == session.id).all()}
     for player_id, sids in list(_player_sids.items()):
+        if player_id not in member_ids:
+            continue
         stripped = {
             **base,
             "results": [

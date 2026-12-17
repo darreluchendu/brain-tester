@@ -16,7 +16,7 @@ import {
 } from '@radix-ui/themes';
 import { CheckIcon, CopyIcon, PersonIcon, StarFilledIcon } from '@radix-ui/react-icons';
 
-const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:8000';
+import { WS_URL } from '../../lib/config';
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
 type Category = 'name' | 'animal' | 'place' | 'thing';
@@ -121,13 +121,29 @@ export default function Play() {
 
   // Chip clicks anchor the grading card to its row: scroll to my card (or the
   // ledger row when I don't grade it) and flash an outline for a moment.
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (focusTimerRef.current) clearTimeout(focusTimerRef.current); }, []);
+
   const focusCard = (playerId: string) => {
     setFocusPlayer(playerId);
-    const el =
-      document.getElementById(`grade-card-${playerId}`) ??
-      document.getElementById(`ledger-row-${(snapshot?.round?.letter ?? '').toLowerCase()}:${playerId}`);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    setTimeout(() => setFocusPlayer(null), 1600);
+    const letter = (snapshot?.round?.letter ?? '').toLowerCase();
+    const scroll = () => {
+      const el =
+        document.getElementById(`grade-card-${playerId}`) ??
+        document.getElementById(`ledger-row-${letter}:${playerId}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    };
+    scroll();
+    if (
+      !document.getElementById(`grade-card-${playerId}`) &&
+      !document.getElementById(`ledger-row-${letter}:${playerId}`)
+    ) {
+      // row lives in a collapsed group: expand it, then anchor once laid out
+      setClosedLetters((prev) => { const next = new Set(prev); next.delete(letter); return next; });
+      setTimeout(scroll, 80);
+    }
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = setTimeout(() => setFocusPlayer(null), 1600);
   };
 
   // Accordion: history letters stay collapsed until opened; the live round and
@@ -189,7 +205,10 @@ export default function Play() {
         setMyReceipts(Object.fromEntries(s.round.my_answers.map((a) => [a.category, a.text])));
       }
       if (s.history) {
-        setHistory(Object.fromEntries(s.history.map((h) => [h.letter, { results: h.results, transfers: h.transfers, disputed: [] }])));
+        // keep any disputes already known locally: the resume payload carries none
+        setHistory((prev) => Object.fromEntries(
+          s.history.map((h) => [h.letter, { results: h.results, transfers: h.transfers, disputed: prev[h.letter]?.disputed ?? [] }]),
+        ));
         for (const h of s.history) seeLetter(h.letter);
       }
       if (s.settled?.letter) setLastScored(s.settled.letter);
@@ -642,7 +661,7 @@ export default function Play() {
                     <Table.Header>
                       <Table.Row>
                         <Table.ColumnHeaderCell>Letter</Table.ColumnHeaderCell>
-                        <Table.ColumnHeaderCell>Player</Table.ColumnHeaderCell>
+                        <Table.ColumnHeaderCell className="ledger-player">Player</Table.ColumnHeaderCell>
                         {CATEGORIES.map(({ key, label }) => (
                           <Table.ColumnHeaderCell key={key}>{label}</Table.ColumnHeaderCell>
                         ))}
@@ -694,7 +713,7 @@ export default function Play() {
                                 {g.live && <span className="live-tag">live</span>}
                               </Table.RowHeaderCell>
                             )}
-                            <Table.Cell>
+                            <Table.Cell className="ledger-player">
                               <Flex gap="1" align="center">
                                 <Text weight="medium">{row.player.name}</Text>
                                 {row.player.id === me && <Text size="1" weight="bold" color="indigo">(you)</Text>}

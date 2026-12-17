@@ -109,12 +109,18 @@ body {
   background-color: var(--gray-2);
 }
 
-.ledger-scroll tbody td:nth-child(1) {
+/* Player column: explicit class (row structure varies — first row starts with
+   the rowSpan letter <th>), pinned under the Letter column. */
+.ledger-scroll .ledger-player {
   position: sticky;
   left: 3.8rem;
   z-index: 1;
   background-color: var(--gray-2);
   box-shadow: 1px 0 0 var(--gray-5);
+}
+
+.ledger-scroll th.ledger-player {
+  z-index: 3;
 }
 
 /* Radix Table.Root ships its own ScrollArea viewport (overflow hidden), which

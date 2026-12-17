@@ -3,6 +3,7 @@ import Head from 'next/head';
 import { useRouter } from 'next/router';
 import { Heading, Card, Container, TextField, Button, Text, Callout } from '@radix-ui/themes';
 import { ArrowRightIcon } from '@radix-ui/react-icons';
+import { API_BASE } from '../../lib/config';
 
 export default function JoinGame() {
   const router = useRouter();
@@ -17,7 +18,7 @@ export default function JoinGame() {
     setError(null);
     try {
       // Validate before navigating: a bad code used to only fail on /play.
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/sessions/${encodeURIComponent(gameId.trim())}`);
+      const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(gameId.trim())}`);
       if (res.status === 404) {
         setError(`No session with code "${gameId.trim()}" — check the code and try again.`);
         return;
